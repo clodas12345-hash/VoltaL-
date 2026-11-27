@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Navigation, Plus, Compass, Star, Search, X, Settings, Radio, Sliders, Power, SlidersHorizontal, ChevronDown } from 'lucide-react';
-import { PlaceCategory, RadarConfig } from '../types';
+import { Navigation, Plus, Compass, Star, Search, X, Settings, Radio, Sliders, Power, SlidersHorizontal, ChevronDown, MapPin } from 'lucide-react';
+import { PlaceCategory, RadarConfig, SearchAnchor } from '../types';
 import { GKDLogo } from './GKDLogo';
 
 const RADIUS_OPTIONS = [
@@ -36,6 +36,8 @@ interface HeaderProps {
   searchRadiusMeters?: number;
   onSearchRadiusChange?: (radiusMeters: number) => void;
   isPinningMode?: boolean;
+  searchAnchor?: SearchAnchor | null;
+  onClearSearchAnchor?: () => void;
 }
 
 export function Header({
@@ -60,6 +62,8 @@ export function Header({
   searchRadiusMeters = 1500,
   onSearchRadiusChange,
   isPinningMode = false,
+  searchAnchor = null,
+  onClearSearchAnchor,
 }: HeaderProps) {
   const [localSearch, setLocalSearch] = useState(searchQuery);
   const [isRadiusSelectorOpen, setIsRadiusSelectorOpen] = useState(false);
@@ -235,7 +239,11 @@ export function Header({
             type="search"
             enterKeyHint="search"
             className="w-full bg-transparent border-none outline-none text-slate-800 text-sm sm:text-base py-1.5 placeholder:text-slate-400 truncate"
-            placeholder={isSearchFocused ? "Digite endereço, rua ou local..." : `Buscar (${radiusFormatted})...`}
+            placeholder={
+              isSearchFocused
+                ? (searchAnchor ? "Buscar nesta região (ex: padaria, restaurante)..." : "Digite endereço, rua ou local...")
+                : (searchAnchor ? `Buscar na área (${radiusFormatted})...` : `Buscar (${radiusFormatted})...`)
+            }
             value={localSearch}
             onFocus={() => setIsSearchFocused(true)}
             onBlur={() => {
@@ -290,6 +298,38 @@ export function Header({
           <Search className="w-4 h-4 sm:w-4.5 sm:h-4.5" />
         </button>
       </div>
+
+      {/* Active Pinned Search Region Indicator */}
+      <AnimatePresence>
+        {searchAnchor && (
+          <motion.div
+            initial={{ opacity: 0, y: -4 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            transition={{ duration: 0.15 }}
+            className="bg-indigo-950/90 backdrop-blur-md text-white rounded-full px-3 py-1.5 shadow-lg border border-indigo-400/40 pointer-events-auto flex items-center justify-between gap-2 text-xs"
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
+              <MapPin className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
+              <span className="text-indigo-200 font-medium shrink-0">Buscando em:</span>
+              <span className="font-bold text-white truncate">
+                {searchAnchor.label || `${searchAnchor.lat.toFixed(4)}, ${searchAnchor.lng.toFixed(4)}`}
+              </span>
+            </div>
+            {onClearSearchAnchor && (
+              <button
+                type="button"
+                onClick={onClearSearchAnchor}
+                className="shrink-0 flex items-center gap-1 bg-white/15 hover:bg-white/25 text-white px-2.5 py-0.5 rounded-full font-semibold text-[11px] transition-colors cursor-pointer"
+                title="Voltar a buscar na minha localização GPS"
+              >
+                <span>Usar GPS</span>
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Expandable Radius Selection Bar */}
       <AnimatePresence>

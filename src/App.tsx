@@ -8,8 +8,8 @@ import { SettingsModal } from './components/SettingsModal';
 import { SearchProximityListModal } from './components/SearchProximityListModal';
 import { RadarModal } from './components/RadarModal';
 import { RadarAlertPopup } from './components/RadarAlertPopup';
-import { SavedPlace, MapPin as MapPinType, PlaceCategory, RadarConfig, RadarAlert, getZoomForRadius } from './types';
-import { Compass, Navigation, Bookmark, Plus, MapPin, X, Radio, Bell } from 'lucide-react';
+import { SavedPlace, MapPin as MapPinType, PlaceCategory, RadarConfig, RadarAlert, SearchAnchor, getZoomForRadius } from './types';
+import { Compass, Navigation, Bookmark, Plus, MapPin, X, Radio, Bell, Search } from 'lucide-react';
 import { InAppBrowser } from './components/InAppBrowser';
 import { REAL_SP_ESTABLISHMENTS } from './data/establishments';
 import { playRadarDetectionChime } from './utils/audio';
@@ -206,6 +206,7 @@ export default function App() {
   const [isStreetViewActive, setIsStreetViewActive] = useState(false);
   const [focusLocationTrigger, setFocusLocationTrigger] = useState<{lat: number, lng: number, zoom?: number, timestamp: number} | null>(null);
   const [pendingPin, setPendingPin] = useState<{lat: number; lng: number; exactAddress?: string} | null>(null);
+  const [searchAnchor, setSearchAnchor] = useState<SearchAnchor | null>(null);
   const [navigationTarget, setNavigationTarget] = useState<{lat: number, lng: number} | null>(null);
   const [compassHeading, setCompassHeading] = useState<number | null>(null);
   const [inAppBrowserUrl, setInAppBrowserUrl] = useState<string | null>(null);
@@ -279,7 +280,7 @@ export default function App() {
 
     // Immediately adjust camera and zoom level on the map to match the new radius
     const targetZoom = getZoomForRadius(radius);
-    const center = userLocation ? { lat: userLocation.lat, lng: userLocation.lng } : { lat: -23.5505, lng: -46.6333 };
+    const center = searchAnchor || (userLocation ? { lat: userLocation.lat, lng: userLocation.lng } : { lat: -23.5505, lng: -46.6333 });
     setFocusLocationTrigger({
       lat: center.lat,
       lng: center.lng,
@@ -353,6 +354,7 @@ export default function App() {
       inAppBrowserUrl ||
       activeRadarAlert ||
       pendingPin ||
+      searchAnchor ||
       isPinningMode ||
       navigationTarget
     );
@@ -367,6 +369,7 @@ export default function App() {
       setInAppBrowserUrl(null);
       setActiveRadarAlert(null);
       setPendingPin(null);
+      setSearchAnchor(null);
       setIsPinningMode(false);
       if (navigationTarget) {
         setNavigationTarget(null);
@@ -592,14 +595,15 @@ export default function App() {
   const handleFilterClick = (categoryName: string | null) => {
     const targetQuery = categoryName === null ? '' : categoryName;
     const isDeselecting = categoryName === null ? searchQuery !== '' : searchQuery === categoryName;
+    const activeCenter = searchAnchor || (userLocation ? { lat: userLocation.lat, lng: userLocation.lng } : { lat: -23.5505, lng: -46.6333 });
 
     if (isDeselecting) {
       // Desmarcar: clear filter and restore preFilterZoom
       setSearchQuery('');
       if (preFilterZoom !== null) {
         setFocusLocationTrigger({
-          lat: userLocation ? userLocation.lat : -23.5505,
-          lng: userLocation ? userLocation.lng : -46.6333,
+          lat: activeCenter.lat,
+          lng: activeCenter.lng,
           zoom: preFilterZoom,
           timestamp: Date.now()
         });
@@ -614,8 +618,8 @@ export default function App() {
       setSearchQuery(targetQuery);
       const targetZoom = getZoomForRadius(searchRadius);
       setFocusLocationTrigger({
-        lat: userLocation ? userLocation.lat : -23.5505,
-        lng: userLocation ? userLocation.lng : -46.6333,
+        lat: activeCenter.lat,
+        lng: activeCenter.lng,
         zoom: targetZoom,
         timestamp: Date.now()
       });
@@ -1190,27 +1194,24 @@ export default function App() {
           categories={categories}
           onOpenSettings={() => setIsSettingsOpen(true)}
           isPinningMode={isPinningMode}
+          searchAnchor={searchAnchor}
+          onClearSearchAnchor={() => {
+            setSearchAnchor(null);
+            const center = userLocation || { lat: -23.5505, lng: -46.6333 };
+            setFocusLocationTrigger({
+              lat: center.lat,
+              lng: center.lng,
+              zoom: searchQuery ? getZoomForRadius(searchRadius) : 17,
+              timestamp: Date.now()
+            });
+            showToast('Busca restaurada para sua localização GPS.');
+          }}
           onOpenAddCustomPin={() => {
-            setIsPinningMode(!isPinningMode);
-            if (!isPinningMode) {
-              if (!userLocation) {
-                handleLocateUser(true);
-                showToast('Buscando localização... Toque em QUALQUER lugar no mapa para alfinetar!');
-                setFocusLocationTrigger({
-                  lat: -23.5505,
-                  lng: -46.6333,
-                  zoom: 19,
-                  timestamp: Date.now()
-                });
-              } else {
-                setFocusLocationTrigger({
-                  lat: userLocation.lat,
-                  lng: userLocation.lng,
-                  zoom: 19,
-                  timestamp: Date.now()
-                });
-                showToast('Modo Alfinete Ativado! Toque em qualquer lugar do mapa para salvar.');
-              }
+            const nextPinning = !isPinningMode;
+            setIsPinningMode(nextPinning);
+            if (nextPinning) {
+              setTracking(false);
+              showToast('Modo Alfinete Ativado! Toque em qualquer lugar do mapa para alfinetar.');
             } else {
               showToast('Modo Alfinete Desativado.');
             }
@@ -1274,7 +1275,7 @@ export default function App() {
         onClearActiveSelect={() => {
           setSelectedPlaceToView(null);
           if (searchQuery) {
-            const center = userLocation || { lat: -23.5505, lng: -46.6333 };
+            const center = searchAnchor || userLocation || { lat: -23.5505, lng: -46.6333 };
             setFocusLocationTrigger({
               lat: center.lat,
               lng: center.lng,
@@ -1291,7 +1292,26 @@ export default function App() {
         onEnableDemo={() => setIsDemoMode(true)}
         focusLocationTrigger={focusLocationTrigger}
         pendingPin={pendingPin}
-        onPendingPinDragEnd={(latLng) => setPendingPin(prev => prev ? { ...prev, ...latLng } : null)}
+        onPendingPinDragEnd={(latLng) => setPendingPin({ lat: latLng.lat, lng: latLng.lng })}
+        onPendingPinResolvedAddress={(latLng, address) =>
+          setPendingPin((prev) =>
+            prev && prev.lat === latLng.lat && prev.lng === latLng.lng
+              ? { ...prev, exactAddress: address }
+              : prev
+          )
+        }
+        searchAnchor={searchAnchor}
+        onSearchAnchorDragEnd={(latLng) => {
+          setSearchAnchor({ lat: latLng.lat, lng: latLng.lng });
+          setTracking(false);
+        }}
+        onSearchAnchorResolvedLabel={(latLng, label) =>
+          setSearchAnchor((prev) =>
+            prev && prev.lat === latLng.lat && prev.lng === latLng.lng
+              ? { ...prev, label }
+              : prev
+          )
+        }
         onMapDragStart={() => setTracking(false)}
         onRecenter={() => {
           setTracking(true);
@@ -1355,7 +1375,7 @@ export default function App() {
           onClose={() => {
             setSelectedPlaceToView(null);
             if (searchQuery) {
-              const center = userLocation || { lat: -23.5505, lng: -46.6333 };
+              const center = searchAnchor || userLocation || { lat: -23.5505, lng: -46.6333 };
               setFocusLocationTrigger({
                 lat: center.lat,
                 lng: center.lng,
@@ -1410,31 +1430,69 @@ export default function App() {
 
       {/* Pending Pin Confirmation */}
       {pendingPin && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[60] bg-white shadow-2xl rounded-3xl p-5 w-[90%] max-w-sm border border-slate-100 flex flex-col gap-4 animate-slideUp">
-          <div className="flex items-center gap-3">
-            <div className="w-12 h-12 bg-blue-100 rounded-full flex items-center justify-center shrink-0">
-              <MapPin className="w-6 h-6 text-blue-600" />
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[60] bg-white shadow-2xl rounded-3xl p-4 sm:p-5 w-[92%] max-w-sm border border-slate-100 flex flex-col gap-3.5 animate-slideUp">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-11 h-11 bg-indigo-100 rounded-full flex items-center justify-center shrink-0">
+                <MapPin className="w-5 h-5 text-indigo-600" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="font-bold text-slate-800 text-base leading-tight truncate">
+                  {pendingPin.exactAddress || 'Local Alfinetado'}
+                </h3>
+                <p className="text-xs text-slate-500 leading-tight mt-0.5">
+                  Arraste o marcador para ajustar e escolha uma ação.
+                </p>
+              </div>
             </div>
-            <div>
-              <h3 className="font-bold text-slate-800 text-lg leading-tight">Novo Local</h3>
-              <p className="text-xs text-slate-500 leading-tight mt-0.5">Arraste o marcador para ajustar, depois confirme.</p>
-            </div>
+            <button
+              type="button"
+              onClick={() => setPendingPin(null)}
+              className="p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-full transition-colors shrink-0 cursor-pointer"
+              title="Cancelar alfinete"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
           <div className="flex gap-2">
-            <button 
-              onClick={() => setPendingPin(null)}
-              className="flex-1 py-3 rounded-2xl font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 transition-colors text-sm"
+            <button
+              type="button"
+              onClick={() => {
+                const anchor: SearchAnchor = {
+                  lat: pendingPin.lat,
+                  lng: pendingPin.lng,
+                  label: pendingPin.exactAddress,
+                };
+                setSearchAnchor(anchor);
+                setPendingPin(null);
+                setIsPinningMode(false);
+                setTracking(false);
+                setFocusLocationTrigger({
+                  lat: anchor.lat,
+                  lng: anchor.lng,
+                  zoom: getZoomForRadius(searchRadius),
+                  timestamp: Date.now(),
+                });
+                if (searchQuery) {
+                  setSearchSubmitTrigger((n) => n + 1);
+                }
+                showToast('Área de busca fixada! Escolha uma categoria ou digite o que procura.');
+              }}
+              className="flex-1 py-2.5 px-3 rounded-2xl font-semibold text-white bg-indigo-600 hover:bg-indigo-700 transition-colors text-xs sm:text-sm shadow-lg shadow-indigo-500/20 flex items-center justify-center gap-1.5 cursor-pointer"
             >
-              Cancelar
+              <Search className="w-4 h-4 shrink-0" />
+              <span>Buscar aqui</span>
             </button>
-            <button 
+            <button
+              type="button"
               onClick={() => {
                 processPendingPinConfirm(pendingPin);
                 setPendingPin(null);
               }}
-              className="flex-1 py-3 rounded-2xl font-semibold text-white bg-blue-600 hover:bg-blue-700 transition-colors text-sm shadow-lg shadow-blue-500/20"
+              className="flex-1 py-2.5 px-3 rounded-2xl font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition-colors text-xs sm:text-sm flex items-center justify-center gap-1.5 cursor-pointer"
             >
-              Confirmar
+              <Bookmark className="w-4 h-4 shrink-0 text-blue-600" />
+              <span>Salvar local</span>
             </button>
           </div>
         </div>
@@ -1446,6 +1504,7 @@ export default function App() {
         onClose={() => setIsProximityModalOpen(false)}
         searchResults={searchResults}
         userLocation={userLocation}
+        searchAnchor={searchAnchor}
         searchRadiusMeters={searchRadius}
         onRadiusChange={handleSearchRadiusChange}
         searchQuery={searchQuery}

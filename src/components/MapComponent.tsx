@@ -4,7 +4,7 @@ import { APIProvider, Map, AdvancedMarker, Pin, InfoWindow, useMap, useMapsLibra
 import { Polyline } from './Polyline';
 import { motion, AnimatePresence } from 'motion/react';
 import { ApiKeySplash } from './ApiKeySplash';
-import { SavedPlace, MapPin as MapPinType, PlaceCategory, RadarConfig, getZoomForRadius } from '../types';
+import { SavedPlace, MapPin as MapPinType, PlaceCategory, RadarConfig, SearchAnchor, getZoomForRadius } from '../types';
 import { getPlacePhoto } from '../utils/photoUtils';
 import { useCachedPhoto } from '../utils/photoCache';
 import { Star, MapPin as PinIcon, Navigation, Bookmark, ExternalLink, X, Volume2, VolumeX, CornerUpLeft, CornerUpRight, ArrowUp, Compass, LocateFixed, Plus, Minus, Radio, RefreshCw, List, RotateCcw, RotateCw } from 'lucide-react';
@@ -67,8 +67,12 @@ interface MapComponentProps {
   isDemoMode: boolean;
   onEnableDemo: () => void;
   focusLocationTrigger?: { lat: number; lng: number; zoom?: number; timestamp: number } | null;
-  pendingPin?: { lat: number; lng: number } | null;
+  pendingPin?: { lat: number; lng: number; exactAddress?: string } | null;
   onPendingPinDragEnd?: (latLng: { lat: number; lng: number }) => void;
+  onPendingPinResolvedAddress?: (latLng: { lat: number; lng: number }, address: string) => void;
+  searchAnchor?: SearchAnchor | null;
+  onSearchAnchorDragEnd?: (latLng: { lat: number; lng: number }) => void;
+  onSearchAnchorResolvedLabel?: (latLng: { lat: number; lng: number }, label: string) => void;
   onMapDragStart?: () => void;
   onMapDoubleClick?: () => void;
   onStreetViewChange?: (isActive: boolean) => void;
@@ -274,6 +278,10 @@ function InnerMapController({
   focusLocationTrigger,
   pendingPin,
   onPendingPinDragEnd,
+  onPendingPinResolvedAddress,
+  searchAnchor = null,
+  onSearchAnchorDragEnd,
+  onSearchAnchorResolvedLabel,
   onMapDragStart,
   onMapDoubleClick,
   onStreetViewChange,
@@ -317,9 +325,12 @@ function InnerMapController({
   // Static map mode (no automatic rotation or auto-following)
   const radiusCircleRef = useRef<google.maps.Circle | null>(null);
 
-  // Draw radius circle around exact user location (Radar mode or dynamic search radius)
+  // Draw radius circle around searchAnchor (if pinned), Radar user location, or current GPS location
   useEffect(() => {
-    if (!map || !mapsLib || !userLocation) {
+    const isRadar = Boolean(radarConfig?.isActive);
+    const circleTarget = isRadar ? userLocation : (searchAnchor || userLocation);
+
+    if (!map || !mapsLib || !circleTarget) {
       if (radiusCircleRef.current) {
         radiusCircleRef.current.setMap(null);
         radiusCircleRef.current = null;
@@ -327,18 +338,17 @@ function InnerMapController({
       return;
     }
 
-    const center = { lat: userLocation.lat, lng: userLocation.lng };
-    const isRadar = radarConfig?.isActive;
-    const circleRadius = isRadar ? (radarConfig.radiusMeters || 1000) : searchRadiusMeters;
-    const strokeColor = isRadar ? '#059669' : '#2563EB';
-    const fillColor = isRadar ? '#10b981' : '#3B82F6';
-    const fillOpacity = isRadar ? 0.14 : 0.08;
+    const center = { lat: circleTarget.lat, lng: circleTarget.lng };
+    const circleRadius = isRadar ? (radarConfig?.radiusMeters || 1000) : searchRadiusMeters;
+    const strokeColor = isRadar ? '#059669' : searchAnchor ? '#4f46e5' : '#2563EB';
+    const fillColor = isRadar ? '#10b981' : searchAnchor ? '#6366f1' : '#3B82F6';
+    const fillOpacity = isRadar ? 0.14 : searchAnchor ? 0.11 : 0.08;
 
     if (!radiusCircleRef.current) {
       radiusCircleRef.current = new mapsLib.Circle({
         strokeColor,
         strokeOpacity: 0.8,
-        strokeWeight: isRadar ? 2.5 : 1.5,
+        strokeWeight: isRadar ? 2.5 : searchAnchor ? 2 : 1.5,
         fillColor,
         fillOpacity,
         map: map,
@@ -354,7 +364,7 @@ function InnerMapController({
         strokeColor,
         fillColor,
         fillOpacity,
-        strokeWeight: isRadar ? 2.5 : 1.5,
+        strokeWeight: isRadar ? 2.5 : searchAnchor ? 2 : 1.5,
       });
       radiusCircleRef.current.setMap(map);
     }
@@ -365,7 +375,7 @@ function InnerMapController({
         radiusCircleRef.current = null;
       }
     };
-  }, [map, mapsLib, userLocation?.lat, userLocation?.lng, radarConfig?.isActive, radarConfig?.radiusMeters, searchRadiusMeters]);
+  }, [map, mapsLib, userLocation?.lat, userLocation?.lng, searchAnchor?.lat, searchAnchor?.lng, radarConfig?.isActive, radarConfig?.radiusMeters, searchRadiusMeters]);
 
   // Adjust map viewport and zoom automatically whenever searchRadiusMeters is changed
   const prevSearchRadiusRef = useRef<number>(searchRadiusMeters);
@@ -374,15 +384,62 @@ function InnerMapController({
     if (prevSearchRadiusRef.current !== searchRadiusMeters) {
       prevSearchRadiusRef.current = searchRadiusMeters;
 
-      const centerCoords = userLocation 
-        ? { lat: userLocation.lat, lng: userLocation.lng } 
-        : (map.getCenter() ? { lat: map.getCenter()!.lat(), lng: map.getCenter()!.lng() } : { lat: -23.5505, lng: -46.6333 });
+      const centerCoords = searchAnchor
+        ? { lat: searchAnchor.lat, lng: searchAnchor.lng }
+        : userLocation
+          ? { lat: userLocation.lat, lng: userLocation.lng }
+          : (map.getCenter() ? { lat: map.getCenter()!.lat(), lng: map.getCenter()!.lng() } : { lat: -23.5505, lng: -46.6333 });
 
       const targetZoom = getZoomForRadius(searchRadiusMeters || 1500);
       safePanTo(centerCoords);
       map.setZoom(targetZoom);
     }
-  }, [searchRadiusMeters, map, userLocation]);
+  }, [searchRadiusMeters, map, userLocation, searchAnchor?.lat, searchAnchor?.lng]);
+
+  // Reverse geocode pendingPin or searchAnchor when coordinates change without an address label
+  useEffect(() => {
+    if (!pendingPin || pendingPin.exactAddress || typeof google === 'undefined') return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const geocodingLib = (await google.maps.importLibrary('geocoding')) as google.maps.GeocodingLibrary;
+        const geocoder = new geocodingLib.Geocoder();
+        const { results } = await geocoder.geocode({
+          location: { lat: pendingPin.lat, lng: pendingPin.lng },
+        });
+        if (!cancelled && results && results[0]?.formatted_address) {
+          onPendingPinResolvedAddress?.({ lat: pendingPin.lat, lng: pendingPin.lng }, results[0].formatted_address);
+        }
+      } catch {
+        // Ignore reverse geocoding failures
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [pendingPin?.lat, pendingPin?.lng, pendingPin?.exactAddress]);
+
+  useEffect(() => {
+    if (!searchAnchor || searchAnchor.label || typeof google === 'undefined') return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const geocodingLib = (await google.maps.importLibrary('geocoding')) as google.maps.GeocodingLibrary;
+        const geocoder = new geocodingLib.Geocoder();
+        const { results } = await geocoder.geocode({
+          location: { lat: searchAnchor.lat, lng: searchAnchor.lng },
+        });
+        if (!cancelled && results && results[0]?.formatted_address) {
+          onSearchAnchorResolvedLabel?.({ lat: searchAnchor.lat, lng: searchAnchor.lng }, results[0].formatted_address);
+        }
+      } catch {
+        // Ignore reverse geocoding failures
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [searchAnchor?.lat, searchAnchor?.lng, searchAnchor?.label]);
 
   // Keep following mode active when radar is on or tracking is requested
   useEffect(() => {
@@ -1129,7 +1186,10 @@ function InnerMapController({
     }
 
     const trimmedQuery = searchQuery.trim();
-    const searchKey = `${trimmedQuery.toLowerCase()}_${searchRadiusMeters}_${searchSubmitTrigger}`;
+    const anchorKey = searchAnchor
+      ? `${searchAnchor.lat.toFixed(5)}_${searchAnchor.lng.toFixed(5)}`
+      : 'gps';
+    const searchKey = `${trimmedQuery.toLowerCase()}_${searchRadiusMeters}_${anchorKey}_${searchSubmitTrigger}`;
     if (lastExecutedSearchRef.current === searchKey) {
       return;
     }
@@ -1147,12 +1207,14 @@ function InnerMapController({
       ? { lat: userLocationRef.current.lat, lng: userLocationRef.current.lng }
       : null;
 
-    // Anchor search around current user coordinate unless user intentionally panned far away
-    const centerCoords = userCoords
-      ? (mapCenterCoords && getDistance(userCoords, mapCenterCoords) > maxRadiusLimit * 2
-          ? mapCenterCoords
-          : userCoords)
-      : (mapCenterCoords ?? { lat: -23.5505, lng: -46.6333 });
+    // Anchor search around pinned searchAnchor if set, otherwise current user coordinate unless intentionally panned far away
+    const centerCoords = searchAnchor
+      ? { lat: searchAnchor.lat, lng: searchAnchor.lng }
+      : userCoords
+        ? (mapCenterCoords && getDistance(userCoords, mapCenterCoords) > maxRadiusLimit * 2
+            ? mapCenterCoords
+            : userCoords)
+        : (mapCenterCoords ?? { lat: -23.5505, lng: -46.6333 });
 
     const normalizedQuery = trimmedQuery.toLowerCase();
 
@@ -1405,6 +1467,7 @@ function InnerMapController({
         try {
           const { suggestions } = await placesLib.AutocompleteSuggestion.fetchAutocompleteSuggestions({
             input: queryText,
+            locationBias: { center: centerCoords, radius },
             language: 'pt-BR',
             region: 'br',
             internalUsageAttributionIds: ['gmp_mcp_codeassist_v1_aistudio'],
@@ -1528,7 +1591,7 @@ function InnerMapController({
       isExecutingSearchRef.current = false;
       setIsScanning(Boolean(radarConfig?.isActive));
     };
-  }, [placesLib, searchQuery, searchRadiusMeters, searchSubmitTrigger, map]);
+  }, [placesLib, searchQuery, searchRadiusMeters, searchSubmitTrigger, searchAnchor?.lat, searchAnchor?.lng, map]);
 
   // Filter saved places by category if a specific category is selected
   const visibleSavedPlaces = useMemo(
@@ -1657,10 +1720,18 @@ function InnerMapController({
             const lat = e.detail.latLng.lat;
             const lng = e.detail.latLng.lng;
 
-            // Only intercept clicks on native points of interest
-            // Do NOT trigger on blank map clicks to avoid annoying accidental pins
-            // UNLESS pinning mode is ACTIVE, in which case we allow any click!
-            if (placeId || isPinningMode) {
+            // When Pinning Mode is active, any tap on the map drops the custom pin
+            if (isPinningMode) {
+              try {
+                if (typeof (e.detail as any).stop === 'function') {
+                  (e.detail as any).stop();
+                }
+              } catch (err) {}
+              onMapClickToAdd({ lat, lng });
+              return;
+            }
+
+            if (placeId) {
               try {
                 if (typeof (e.detail as any).stop === 'function') {
                   (e.detail as any).stop();
@@ -1672,12 +1743,6 @@ function InnerMapController({
                   (e as any).domEvent.preventDefault();
                 }
               } catch (err) {}
-              
-              // If it's a manual pin click on blank space
-              if (!placeId && isPinningMode) {
-                onMapClickToAdd({ lat, lng });
-                return;
-              }
 
               if (placesLib && placesLib.Place) {
                 const place = new placesLib.Place({ id: placeId });
@@ -1737,9 +1802,17 @@ function InnerMapController({
               }
             }
 
-            // Normal map click (no specific POI selected)
-            onClearActiveSelect();
-            if (onMapDragStart) onMapDragStart();
+            // If a place card is currently open, first click dismisses it
+            if (activeSelectedPlace) {
+              onClearActiveSelect();
+              if (onMapDragStart) onMapDragStart();
+              return;
+            }
+
+            // Otherwise, clicking on the map drops a pin so the user can search nearby or save it
+            if (!navigationTarget && !isStreetViewActive) {
+              onMapClickToAdd({ lat, lng });
+            }
           }
         }}
         onContextmenu={(e) => {
@@ -1749,22 +1822,17 @@ function InnerMapController({
             
             const performContextGeocode = async () => {
               try {
-                // Try free Nominatim first to avoid billing errors
-                const resp = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}&zoom=18`, {
-                  headers: { 'Accept-Language': 'pt-BR,pt;q=0.9', 'User-Agent': 'VoltaLa-GKD-Mobility-App' }
-                });
-                
-                if (resp.ok) {
-                  const data = await resp.json();
-                  if (data && data.display_name) {
-                    onMapClickToAdd({ lat, lng, exactAddress: data.display_name });
+                if (typeof google !== 'undefined') {
+                  const geocodingLib = (await google.maps.importLibrary('geocoding')) as google.maps.GeocodingLibrary;
+                  const geocoder = new geocodingLib.Geocoder();
+                  const { results } = await geocoder.geocode({ location: { lat, lng } });
+                  if (results && results[0]?.formatted_address) {
+                    onMapClickToAdd({ lat, lng, exactAddress: results[0].formatted_address });
                     return;
                   }
                 }
-
-                // If Nominatim fails, we skip Google Geocoding to avoid billing errors
                 onMapClickToAdd({ lat, lng });
-              } catch (err) {
+              } catch {
                 onMapClickToAdd({ lat, lng });
               }
             };
@@ -1814,17 +1882,45 @@ function InnerMapController({
           </AdvancedMarker>
         )}
 
+        {/* Active Search Anchor Marker (draggable region center) */}
+        {searchAnchor && !navigationTarget && (
+          <AdvancedMarker
+            position={{ lat: searchAnchor.lat, lng: searchAnchor.lng }}
+            draggable={true}
+            title={searchAnchor.label ? `Área de busca: ${searchAnchor.label}` : 'Área de busca alfinetada (arraste para mover)'}
+            onDragEnd={(e) => {
+              if (e.latLng && onSearchAnchorDragEnd) {
+                onSearchAnchorDragEnd({ lat: e.latLng.lat(), lng: e.latLng.lng() });
+              }
+            }}
+            zIndex={210}
+          >
+            <div className="relative flex flex-col items-center cursor-grab active:cursor-grabbing select-none">
+              <div className="px-2 py-0.5 mb-1 rounded-full bg-indigo-700 text-white text-[10px] font-bold shadow-lg border border-indigo-300/60 whitespace-nowrap">
+                Área de busca
+              </div>
+              <div className="relative flex items-center justify-center">
+                <div className="absolute w-10 h-10 bg-indigo-500/35 rounded-full animate-ping" />
+                <div className="w-8 h-8 rounded-full bg-indigo-600 border-2 border-white shadow-xl flex items-center justify-center text-white relative z-10">
+                  <PinIcon className="w-4 h-4" />
+                </div>
+              </div>
+              <div className="w-1 h-2.5 bg-indigo-700 rounded-b shadow-sm -mt-0.5" />
+            </div>
+          </AdvancedMarker>
+        )}
+
         {/* Pending Custom Pin */}
         {pendingPin && (
           <AdvancedMarker 
-            position={pendingPin} 
+            position={{ lat: pendingPin.lat, lng: pendingPin.lng }} 
             draggable={true}
             onDragEnd={(e) => {
               if (e.latLng && onPendingPinDragEnd) {
                 onPendingPinDragEnd({ lat: e.latLng.lat(), lng: e.latLng.lng() });
               }
             }}
-            zIndex={100}
+            zIndex={220}
           >
             <ThinPin color="#2563eb" />
           </AdvancedMarker>

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { X, MapPin, Navigation, Star, Compass, Clock, Phone, MessageCircle, DollarSign, ChevronDown, ChevronUp, SlidersHorizontal, Check, Radio } from 'lucide-react';
-import { MapPin as MapPinType } from '../types';
+import { MapPin as MapPinType, SearchAnchor } from '../types';
 import { getPlacePhoto } from '../utils/photoUtils';
 import { PhotoWithFallback } from './PhotoWithFallback';
 import { getOpeningStatus, getWeekdaySchedules, getDefaultOpeningHoursForCategory } from '../utils/openingHours';
@@ -15,6 +15,7 @@ interface SearchProximityListModalProps {
   searchRadiusMeters?: number;
   onRadiusChange?: (radiusMeters: number) => void;
   searchQuery?: string;
+  searchAnchor?: SearchAnchor | null;
 }
 
 const RADIUS_OPTIONS = [
@@ -37,6 +38,7 @@ export function SearchProximityListModal({
   searchRadiusMeters = 1500,
   onRadiusChange,
   searchQuery = '',
+  searchAnchor = null,
   onOpenRadar,
 }: SearchProximityListModalProps & { onOpenRadar?: () => void }) {
   const [expandedHoursPlaceId, setExpandedHoursPlaceId] = useState<string | null>(null);
@@ -58,7 +60,7 @@ export function SearchProximityListModal({
     return R * c; // Distance in km
   };
 
-  const currentCenter = userLocation || { lat: -23.5505, lng: -46.6333 };
+  const currentCenter = searchAnchor || userLocation || { lat: -23.5505, lng: -46.6333 };
 
   // Sort search results by distance from userLocation
   const sortedResults = [...searchResults].sort((a, b) => {
@@ -84,7 +86,9 @@ export function SearchProximityListModal({
               <div>
                 <h2 className="text-lg font-bold text-white leading-tight">Lista de Locais</h2>
                 <p className="text-xs text-slate-400">
-                  {searchQuery ? `Resultados para "${searchQuery}"` : 'Locais ordenados por proximidade'}
+                  {searchQuery
+                    ? `Resultados para "${searchQuery}"${searchAnchor?.label ? ` em ${searchAnchor.label}` : ''}`
+                    : 'Locais ordenados por proximidade'}
                 </p>
               </div>
             </div>
@@ -232,7 +236,7 @@ export function SearchProximityListModal({
                       <div className="flex items-center gap-2 flex-wrap">
                         {/* Distância */}
                         <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-800 bg-emerald-100/80 px-2 py-0.5 rounded-full border border-emerald-200">
-                          📍 {distText} de você
+                          📍 {distText} {searchAnchor ? 'do ponto alfinetado' : 'de você'}
                         </span>
 
                         {/* Status Aberto/Fechado */}

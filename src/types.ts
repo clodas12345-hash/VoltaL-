@@ -44,6 +44,12 @@ export interface MapPin {
   description?: string;
 }
 
+export interface SearchAnchor {
+  lat: number;
+  lng: number;
+  label?: string;
+}
+
 export interface RadarAlert {
   id: string;
   place: MapPin;
