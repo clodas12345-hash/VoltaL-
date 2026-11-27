@@ -203,7 +203,7 @@ export function normalizeText(text: string): string {
     .trim();
 }
 
-// Generate realistic simulated radar matches within 1km of the user when in demo mode
+// Generate realistic simulated radar matches distributed uniformly across 360 degrees around the user
 export function generateDemoRadarPlaces(
   userLat: number,
   userLng: number,
@@ -244,7 +244,6 @@ export function generateDemoRadarPlaces(
   
   if (!preset) {
     const capitalizedKeyword = keyword ? keyword.charAt(0).toUpperCase() + keyword.slice(1) : 'Local';
-    // Choose professional storefront/service fallback photos
     preset = {
       photos: [
         'https://images.unsplash.com/photo-1577495508048-b635879837f1?w=600&auto=format&fit=crop&q=80',
@@ -255,19 +254,14 @@ export function generateDemoRadarPlaces(
         `${capitalizedKeyword} Central`,
         `Espaço ${capitalizedKeyword} 24h`,
         `${capitalizedKeyword} & Cia`,
+        `Centro ${capitalizedKeyword} Norte`,
+        `Comércio ${capitalizedKeyword} Sul`,
+        `${capitalizedKeyword} Express Leste`,
       ],
       price: 'R$ 25 - R$ 150',
       description: `Estabelecimento especializado em ${keyword || 'serviços e comércio'} com atendimento profissional e localização privilegiada.`,
     };
   }
-
-
-  // Generate 2 or 3 establishments nearby (between 300m and 850m from user)
-  const offsets = [
-    { dLat: 0.0032, dLng: 0.0028, dist: 420 }, // ~420m away
-    { dLat: -0.0041, dLng: 0.0035, dist: 630 }, // ~630m away
-    { dLat: 0.0025, dLng: -0.0045, dist: 780 }, // ~780m away
-  ];
 
   let categoryName = 'Restaurante';
   if (presetKey === 'mecanica') categoryName = 'Oficina Mecânica';
@@ -281,23 +275,37 @@ export function generateDemoRadarPlaces(
     categoryName = keyword.charAt(0).toUpperCase() + keyword.slice(1);
   }
 
-  return preset.sampleNames.slice(0, 3).map((name, idx) => {
-    const offset = offsets[idx % offsets.length];
-    const placeLat = userLat + offset.dLat;
-    const placeLng = userLng + offset.dLng;
+  const names = preset.sampleNames;
+  const count = Math.max(6, names.length);
+  const results: MapPinType[] = [];
 
-    return {
-      id: `radar-gen-${presetKey || 'custom'}-${idx}-${Math.abs(Math.floor(userLat * 1000))}`,
-      name: name,
-      address: `Avenida Principal, ${100 + idx * 45} - Próximo a Você`,
+  for (let i = 0; i < count; i++) {
+    const name = names[i % names.length];
+    // Uniform distribution across 360 degrees (2*PI radians)
+    const angle = (i * 2 * Math.PI) / count + 0.15 * (i % 2);
+    // Distance spread uniformly between 35% and 85% of radiusMeters
+    const distRatio = 0.35 + 0.5 * (((i * 37) % 100) / 100);
+    const distanceMeters = Math.min(radiusMeters * 0.9, Math.max(200, radiusMeters * distRatio));
+
+    // Convert distance & angle to lat/lng offsets
+    const dLat = (distanceMeters * Math.cos(angle)) / 111320;
+    const dLng = (distanceMeters * Math.sin(angle)) / (111320 * Math.cos((userLat * Math.PI) / 180));
+
+    const placeLat = userLat + dLat;
+    const placeLng = userLng + dLng;
+
+    results.push({
+      id: `radar-gen-${presetKey || 'custom'}-${i}-${Math.abs(Math.floor(userLat * 1000))}`,
+      name: i >= names.length ? `${keyword || 'Local'} ${i + 1}` : name,
+      address: `Avenida / Rua Principal, ${120 + i * 55} - Região Uniforme`,
       lat: placeLat,
       lng: placeLng,
       category: categoryName,
-      rating: Number((4.7 + idx * 0.1).toFixed(1)),
-      userRatingsTotal: 180 + idx * 75,
-      photoUrl: preset.photos[idx % preset.photos.length],
+      rating: Number((4.6 + (i % 4) * 0.1).toFixed(1)),
+      userRatingsTotal: 150 + i * 45,
+      photoUrl: preset.photos[i % preset.photos.length],
       priceLevel: preset.price,
-      description: `${preset.description} (Detectado pelo Radar)`,
+      description: `${preset.description} (Distribuído uniformemente no raio)`,
       peakHours: 'Pico das 12h00 às 14h00 e 19h30 às 22h30',
       openingHours: [
         'segunda-feira: 11:30 – 23:00',
@@ -308,6 +316,9 @@ export function generateDemoRadarPlaces(
         'sábado: 11:30 – 00:00',
         'domingo: 12:00 – 22:00',
       ],
-    };
-  });
+    });
+  }
+
+  return results;
 }
+

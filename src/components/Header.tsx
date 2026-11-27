@@ -29,6 +29,7 @@ interface HeaderProps {
   radarDetectedCount: number;
   searchQuery: string;
   onSearchChange: (q: string) => void;
+  onSearchSubmit?: () => void;
   onFilterClick?: (category: string | null) => void;
   categories: PlaceCategory[];
   onOpenSettings: () => void;
@@ -52,6 +53,7 @@ export function Header({
   radarDetectedCount,
   searchQuery,
   onSearchChange,
+  onSearchSubmit,
   onFilterClick,
   categories,
   onOpenSettings,
@@ -63,13 +65,21 @@ export function Header({
   const [isRadiusSelectorOpen, setIsRadiusSelectorOpen] = useState(false);
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const inputRef = React.useRef<HTMLInputElement>(null);
+  const debounceTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Debounce logic for precision searching - optimized to 280ms for instant feel
+  // Debounce logic for searching while typing
   useEffect(() => {
-    const timeout = setTimeout(() => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+    }
+    debounceTimerRef.current = setTimeout(() => {
       onSearchChange(localSearch);
-    }, 280);
-    return () => clearTimeout(timeout);
+    }, 500);
+    return () => {
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [localSearch]);
 
@@ -79,9 +89,14 @@ export function Header({
 
   const handleSearchSubmit = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
     inputRef.current?.blur();
     setIsSearchFocused(false);
     onSearchChange(localSearch);
+    onSearchSubmit?.();
   };
 
   const radiusFormatted = searchRadiusMeters >= 1000 
@@ -220,7 +235,7 @@ export function Header({
             type="search"
             enterKeyHint="search"
             className="w-full bg-transparent border-none outline-none text-slate-800 text-sm sm:text-base py-1.5 placeholder:text-slate-400 truncate"
-            placeholder={isSearchFocused ? "Digite o nome (ex: Avelinos Car)..." : `Buscar (${radiusFormatted})...`}
+            placeholder={isSearchFocused ? "Digite endereço, rua ou local..." : `Buscar (${radiusFormatted})...`}
             value={localSearch}
             onFocus={() => setIsSearchFocused(true)}
             onBlur={() => {

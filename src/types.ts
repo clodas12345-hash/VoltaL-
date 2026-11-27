@@ -21,6 +21,7 @@ export interface SavedPlace {
   customPhotos?: string[];
   createdAt: string;
   description?: string;
+  visited?: boolean;
 }
 
 export interface MapPin {

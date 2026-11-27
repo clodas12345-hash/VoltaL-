@@ -15,7 +15,7 @@ import { REAL_SP_ESTABLISHMENTS } from './data/establishments';
 import { playRadarDetectionChime } from './utils/audio';
 import { getDistanceMeters, normalizeText, generateDemoRadarPlaces } from './utils/radarScanner';
 import { isValidAttachment } from './utils/fileAttachment';
-import { requestNotificationPermission, sendAppNotification, scheduleTestNotificationIn5Seconds } from './utils/notifications';
+import { requestNotificationPermission, sendAppNotification } from './utils/notifications';
 import { ICON_BASE64 } from './iconBase64';
 import { App as CapApp } from '@capacitor/app';
 import { LocalNotifications } from '@capacitor/local-notifications';
@@ -79,6 +79,7 @@ const DEFAULT_SAVED_PLACES: SavedPlace[] = [
       'domingo: 11:30 – 22:00'
     ],
     createdAt: new Date().toISOString(),
+    visited: true,
   },
   {
     id: 'default-baruel-1',
@@ -103,6 +104,7 @@ const DEFAULT_SAVED_PLACES: SavedPlace[] = [
       'domingo: 11:00 – 18:00'
     ],
     createdAt: new Date().toISOString(),
+    visited: false,
   },
   {
     id: 'default-baruel-2',
@@ -127,6 +129,7 @@ const DEFAULT_SAVED_PLACES: SavedPlace[] = [
       'domingo: 12:00 – 23:00'
     ],
     createdAt: new Date().toISOString(),
+    visited: true,
   },
   {
     id: 'default-3',
@@ -175,6 +178,7 @@ export default function App() {
 
   const [userLocation, setUserLocation] = useState<{ lat: number; lng: number; heading?: number | null } | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchSubmitTrigger, setSearchSubmitTrigger] = useState(0);
   const [searchResults, setSearchResults] = useState<MapPinType[]>([]);
   const [isProximityModalOpen, setIsProximityModalOpen] = useState(false);
   const [selectedPlaceToView, setSelectedPlaceToView] = useState<any | null>(() => {
@@ -310,16 +314,12 @@ export default function App() {
   const [radarDetectedPlaces, setRadarDetectedPlaces] = useState<MapPinType[]>([]);
   const radarAlertedPlaceIdsRef = useRef<Set<string>>(new Set());
 
-  // Estado e inicialização de notificações locais Android 13+ (Samsung) ao abrir o app
-  const [notificationPermissionStatus, setNotificationPermissionStatus] = useState<'granted' | 'denied'>('denied');
-
+  // Inicialização de notificações locais Android 13+ (Samsung) ao abrir o app
   useEffect(() => {
     const initLocalNotifications = async () => {
       try {
         // 1. Solicitar a permissão POST_NOTIFICATIONS do Android 13 ao abrir o app
-        const permResult = await LocalNotifications.requestPermissions();
-        const status = permResult.display === 'granted' ? 'granted' : 'denied';
-        setNotificationPermissionStatus(status);
+        await LocalNotifications.requestPermissions();
 
         // 2. Criar o canal "padrao" antes de agendar qualquer notificação
         await LocalNotifications.createChannel({
@@ -332,49 +332,13 @@ export default function App() {
         });
       } catch (err) {
         console.warn('Inicialização LocalNotifications (web/fallback):', err);
-        const fallbackStatus = await requestNotificationPermission();
-        setNotificationPermissionStatus(fallbackStatus);
+        await requestNotificationPermission();
       }
     };
 
     initLocalNotifications();
   }, []);
 
-  const handleTestNotification5Seconds = async () => {
-    try {
-      const permResult = await LocalNotifications.requestPermissions();
-      const status = permResult.display === 'granted' ? 'granted' : 'denied';
-      setNotificationPermissionStatus(status);
-
-      await LocalNotifications.createChannel({
-        id: 'padrao',
-        name: 'Notificações Padrão',
-        description: 'Canal padrão de notificações do VoltaLá',
-        importance: 5,
-        visibility: 1,
-        vibration: true,
-      });
-
-      const uniqueId = Math.floor(Date.now() % 100000000) + Math.floor(Math.random() * 1000);
-      await LocalNotifications.schedule({
-        notifications: [
-          {
-            channelId: 'padrao',
-            id: uniqueId,
-            title: 'VoltaLá 📡 Teste de Notificação',
-            body: 'Notificação local disparada 5 segundos após o clique!',
-            smallIcon: 'ic_stat_icon_config_sample',
-            schedule: { at: new Date(Date.now() + 5000) },
-          },
-        ],
-      });
-      showToast('Notificação agendada! Será exibida em 5 segundos.');
-    } catch (err) {
-      const fallbackPerm = await scheduleTestNotificationIn5Seconds();
-      setNotificationPermissionStatus(fallbackPerm);
-      showToast('Notificação agendada! Será exibida em 5 segundos.');
-    }
-  };
 
   // Trata o botão voltar físico/sistema do celular Android para nunca fechar o app.
   // Se estiver em qualquer tela que não seja a inicial, volta para a tela inicial.
@@ -660,20 +624,26 @@ export default function App() {
   };
 
   useEffect(() => {
-    let animFrameId: number | null = null;
+    let timerId: number | null = null;
     let pendingHeading: number | null = null;
     let prevAppliedHeading = -999;
+    let lastUpdateMs = 0;
     let hasAbsolute = false;
 
+    const shortestAngleDiff = (a: number, b: number) =>
+      Math.abs(((a - b + 540) % 360) - 180);
+
     const applyHeading = () => {
+      timerId = null;
       if (pendingHeading !== null) {
-        if (Math.abs(pendingHeading - prevAppliedHeading) >= 0.4) {
-          prevAppliedHeading = pendingHeading;
-          setCompassHeading(Math.round(pendingHeading * 10) / 10);
+        const normalized = ((Math.round(pendingHeading) % 360) + 360) % 360;
+        if (prevAppliedHeading === -999 || shortestAngleDiff(normalized, prevAppliedHeading) >= 3) {
+          prevAppliedHeading = normalized;
+          lastUpdateMs = Date.now();
+          setCompassHeading(normalized);
         }
         pendingHeading = null;
       }
-      animFrameId = null;
     };
 
     const handleOrientation = (event: any) => {
@@ -683,20 +653,21 @@ export default function App() {
 
       let heading: number | null = null;
       if (event.webkitCompassHeading !== undefined && event.webkitCompassHeading !== null) {
-        // iOS Safari gives 0-360 directly (0 is North)
         heading = event.webkitCompassHeading;
       } else if (event.alpha !== null && event.alpha !== undefined) {
-        // Android standard (alpha: 0-360)
         if (event.type === 'deviceorientation' && hasAbsolute) {
-          return; // Ignore relative orientation if absolute is available
+          return;
         }
         heading = (360 - event.alpha) % 360;
       }
-      
+
       if (heading !== null && !isNaN(heading)) {
-        pendingHeading = (heading + 360) % 360;
-        if (!animFrameId) {
-          animFrameId = requestAnimationFrame(applyHeading);
+        pendingHeading = ((heading % 360) + 360) % 360;
+        const elapsed = Date.now() - lastUpdateMs;
+        if (elapsed >= 250 && !timerId) {
+          applyHeading();
+        } else if (!timerId) {
+          timerId = window.setTimeout(applyHeading, Math.max(50, 250 - elapsed));
         }
       }
     };
@@ -705,7 +676,7 @@ export default function App() {
     window.addEventListener('deviceorientation', handleOrientation, { passive: true });
 
     return () => {
-      if (animFrameId) cancelAnimationFrame(animFrameId);
+      if (timerId !== null) clearTimeout(timerId);
       window.removeEventListener('deviceorientationabsolute', handleOrientation);
       window.removeEventListener('deviceorientation', handleOrientation);
     };
@@ -1209,6 +1180,10 @@ export default function App() {
             setSearchQuery(q);
             setTracking(false);
           }}
+          onSearchSubmit={() => {
+            setSearchSubmitTrigger((n) => n + 1);
+            setTracking(false);
+          }}
           searchRadiusMeters={searchRadius}
           onSearchRadiusChange={handleSearchRadiusChange}
           onFilterClick={handleFilterClick}
@@ -1327,10 +1302,15 @@ export default function App() {
           handleLocateUser(true, false);
         }}
         onStreetViewChange={setIsStreetViewActive}
-        onMapHeadingChange={(heading) => setCompassHeading(Math.round(heading))}
+        onMapHeadingChange={(heading) => {
+          const normalized = ((Math.round(heading) % 360) + 360) % 360;
+          setCompassHeading(normalized);
+        }}
         radarConfig={radarConfig}
         onOpenRadar={() => setIsRadarModalOpen(true)}
         searchRadiusMeters={searchRadius}
+        searchSubmitTrigger={searchSubmitTrigger}
+        showToast={showToast}
       />
 
       {/* Saved Places Sidebar */}
@@ -1395,18 +1375,18 @@ export default function App() {
             }
           }}
           onNavigate={() => {
-            // Simply trigger internal navigation mode without blocking confirm
             sendAppNotification('Navegação Iniciada 🧭', {
               body: `Navegando em tempo real até "${selectedPlaceToView.name}"`
             }).catch(console.error);
+            setIsSimulatingDrive(false);
             setNavigationTarget({ lat: selectedPlaceToView.lat, lng: selectedPlaceToView.lng });
             setSelectedPlaceToView(null);
             setIsSavedSidebarOpen(false);
             setIsProximityModalOpen(false);
             setTracking(true);
-            
-            // Auto-start simulation in preview mode for better UX verification
-            setIsSimulatingDrive(true);
+            if (!userLocation) {
+              handleLocateUser(false, false);
+            }
 
             setFocusLocationTrigger({
               lat: userLocation ? userLocation.lat : selectedPlaceToView.lat,
@@ -1414,7 +1394,7 @@ export default function App() {
               zoom: 18,
               timestamp: Date.now()
             });
-            showToast('Navegação iniciada (Simulação ativa)');
+            showToast('Navegação em tempo real iniciada');
           }}
           onOpenWebsite={setInAppBrowserUrl}
         />
@@ -1572,23 +1552,6 @@ export default function App() {
             showToast(`Navegando até ${place.name}`);
           }}
         />
-      )}
-
-      {/* Barra de Depuração de Permissão e Teste de Notificação Local (Android 13+) */}
-      {!isStreetViewActive && !navigationTarget && (
-        <div className="fixed bottom-4 left-3 z-30 flex items-center gap-2 bg-white/95 backdrop-blur-md px-3 py-1.5 rounded-full shadow-lg border border-slate-200 pointer-events-auto">
-          <span className="text-[11px] font-semibold text-slate-600">
-            Permissão: <strong className={notificationPermissionStatus === 'granted' ? 'text-emerald-600' : 'text-rose-600'}>{notificationPermissionStatus}</strong>
-          </span>
-          <button
-            type="button"
-            onClick={handleTestNotification5Seconds}
-            className="bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white text-[11px] font-bold px-2.5 py-1 rounded-full shadow-xs flex items-center gap-1 transition-all cursor-pointer"
-          >
-            <Bell className="w-3 h-3" />
-            <span>Testar notificação</span>
-          </button>
-        </div>
       )}
 
       {/* Toast Notification */}

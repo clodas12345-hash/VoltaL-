@@ -1,5 +1,5 @@
 
-import React, { Component, ReactNode, useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState, useRef, useMemo } from 'react';
 import { APIProvider, Map, AdvancedMarker, Pin, InfoWindow, useMap, useMapsLibrary } from '@vis.gl/react-google-maps';
 import { Polyline } from './Polyline';
 import { motion, AnimatePresence } from 'motion/react';
@@ -9,6 +9,11 @@ import { getPlacePhoto } from '../utils/photoUtils';
 import { useCachedPhoto } from '../utils/photoCache';
 import { Star, MapPin as PinIcon, Navigation, Bookmark, ExternalLink, X, Volume2, VolumeX, CornerUpLeft, CornerUpRight, ArrowUp, Compass, LocateFixed, Plus, Minus, Radio, RefreshCw, List, RotateCcw, RotateCw } from 'lucide-react';
 import { getDefaultOpeningHoursForCategory } from '../utils/openingHours';
+import {
+  buildQuadrantSearchCenters,
+  selectSpatiallyUniformPlaces,
+  disperseMarkersWithControlledJitter,
+} from '../utils/spatialDispersion';
 
 export const DEFAULT_GOOGLE_MAPS_KEY = 'AIzaSyAIJinnkUYTK9D-JfUkvUci-c2vDOVaQDo';
 
@@ -76,6 +81,7 @@ interface MapComponentProps {
   radarConfig?: RadarConfig;
   onOpenRadar?: () => void;
   searchRadiusMeters?: number;
+  searchSubmitTrigger?: number;
   showToast?: (message: string) => void;
   isPinningMode?: boolean;
 }
@@ -92,6 +98,13 @@ const CATEGORY_COLORS: Record<string, string> = {
   'Outros': '#64748b',      // slate
 };
 
+const FALLBACK_POLYLINE_OPTIONS: google.maps.PolylineOptions = {
+  strokeColor: '#3b82f6',
+  strokeOpacity: 0.8,
+  strokeWeight: 6,
+  zIndex: 100,
+};
+
 const getManeuverIcon = (maneuver?: string, instructions?: string) => {
   const text = ((maneuver || '') + ' ' + (instructions || '')).toLowerCase();
   if (text.includes('left') || text.includes('esquerda')) {
@@ -106,21 +119,7 @@ const getManeuverIcon = (maneuver?: string, instructions?: string) => {
   return <ArrowUp className="w-6 h-6 text-white" />;
 };
 
-// Helper function to disperse overlapping markers slightly so every pin is distinct and clickable
-const getOffsetForPlace = (lat: number, lng: number, allPlaces: Array<{ lat: number; lng: number }>, index: number) => {
-  const cluster = allPlaces.filter((p) => Math.abs(p.lat - lat) < 0.00025 && Math.abs(p.lng - lng) < 0.00025);
-  if (cluster.length <= 1) return { lat, lng };
-  
-  const clusterIndex = cluster.findIndex(p => Math.abs(p.lat - lat) < 0.00003 && Math.abs(p.lng - lng) < 0.00003);
-  const activeIdx = clusterIndex >= 0 ? clusterIndex : index % cluster.length;
-  
-  const angle = (activeIdx / cluster.length) * 2 * Math.PI;
-  const radiusOffset = 0.00024; // ~24 meters
-  return {
-    lat: lat + Math.sin(angle) * radiusOffset,
-    lng: lng + Math.cos(angle) * (radiusOffset * 1.1),
-  };
-};
+// Marker dispersion is handled by disperseMarkersWithControlledJitter in utils/spatialDispersion.ts
 
 const getCategorySvgIcon = (category?: string, title?: string, isSaved?: boolean) => {
   if (isSaved) {
@@ -290,6 +289,7 @@ function InnerMapController({
   radarConfig,
   onOpenRadar,
   searchRadiusMeters = 1500,
+  searchSubmitTrigger = 0,
   showToast,
   isPinningMode = false,
 }: MapComponentProps & {
@@ -306,16 +306,13 @@ function InnerMapController({
   const [isFollowingUser, setIsFollowingUser] = useState<boolean>(false);
   const [isScanning, setIsScanning] = useState(false);
 
-  // Sync scanning state with search execution or radar activity
   useEffect(() => {
-    const timer = setInterval(() => {
-      const active = isExecutingSearchRef.current || (radarConfig?.isActive ?? false);
-      if (active !== isScanning) {
-        setIsScanning(active);
-      }
-    }, 200);
-    return () => clearInterval(timer);
-  }, [isScanning, radarConfig?.isActive]);
+    if (radarConfig?.isActive) {
+      setIsScanning(true);
+    } else if (!isExecutingSearchRef.current) {
+      setIsScanning(false);
+    }
+  }, [radarConfig?.isActive]);
 
   // Static map mode (no automatic rotation or auto-following)
   const radiusCircleRef = useRef<google.maps.Circle | null>(null);
@@ -391,11 +388,8 @@ function InnerMapController({
   useEffect(() => {
     if (radarConfig?.isActive || isTrackingLocation) {
       setIsFollowingUser(true);
-      if (map && userLocation) {
-        map.panTo({ lat: userLocation.lat, lng: userLocation.lng });
-      }
     }
-  }, [radarConfig?.isActive, isTrackingLocation, map, userLocation?.lat, userLocation?.lng]);
+  }, [radarConfig?.isActive, isTrackingLocation]);
 
   // Reset to following mode when navigation target starts
   useEffect(() => {
@@ -450,36 +444,68 @@ function InnerMapController({
     }
   };
 
-  const [directionsService, setDirectionsService] = useState<google.maps.DirectionsService>();
-  const [directionsRenderer, setDirectionsRenderer] = useState<google.maps.DirectionsRenderer>();
+  interface ActiveNavStep {
+    instructions: string;
+    maneuver: string;
+    endLat: number;
+    endLng: number;
+    distanceText: string;
+    durationText: string;
+  }
 
-  // Turn by turn navigation state
-  const [directionsResult, setDirectionsResult] = useState<google.maps.DirectionsResult | null>(null);
+  interface ActiveNavRoute {
+    path: Array<{ lat: number; lng: number }>;
+    distanceText: string;
+    durationText: string;
+    durationSeconds: number;
+    steps: ActiveNavStep[];
+    isFallback?: boolean;
+  }
+
+  const routePolylinesRef = useRef<google.maps.Polyline[]>([]);
+  const [activeRoute, setActiveRoute] = useState<ActiveNavRoute | null>(null);
+  const activeRouteRef = useRef<ActiveNavRoute | null>(null);
+  useEffect(() => {
+    activeRouteRef.current = activeRoute;
+  }, [activeRoute]);
+
   const [currentStepIndex, setCurrentStepIndex] = useState(0);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [isRecalculating, setIsRecalculating] = useState(false);
+  const [manualRecalcCount, setManualRecalcCount] = useState(0);
   const lastSpokenStepRef = useRef<number>(-1);
+  const lastSpokenTimeRef = useRef<number>(0);
+  const lastRecalcSpeechTimeRef = useRef<number>(0);
   const isRoutingInProgressRef = useRef(false);
   const lastRecalculateTimeRef = useRef<number>(0);
 
-  // Helper function to strip HTML from directions
-  const stripHtml = (html: string) => {
-    const tmp = document.createElement("DIV");
-    tmp.innerHTML = html;
-    return tmp.textContent || tmp.innerText || "";
+  const clearRoutePolylines = () => {
+    routePolylinesRef.current.forEach((p) => p.setMap(null));
+    routePolylinesRef.current = [];
   };
 
+  // Helper function to strip HTML from directions
+  const stripHtml = (html: string) => {
+    const tmp = document.createElement('DIV');
+    tmp.innerHTML = html;
+    return tmp.textContent || tmp.innerText || '';
+  };
+
+  // Shortest angular difference (0..180)
+  const shortestAngleDiff = (a: number, b: number) =>
+    Math.abs(((a - b + 540) % 360) - 180);
+
   // Helper for coordinates distance
-  function getDistance(p1: {lat: number, lng: number}, p2: {lat: number, lng: number}) {
+  function getDistance(p1: { lat: number; lng: number }, p2: { lat: number; lng: number }) {
     const R = 6371e3;
-    const φ1 = p1.lat * Math.PI/180;
-    const φ2 = p2.lat * Math.PI/180;
-    const Δφ = (p2.lat-p1.lat) * Math.PI/180;
-    const Δλ = (p2.lng-p1.lng) * Math.PI/180;
-    const a = Math.sin(Δφ/2) * Math.sin(Δφ/2) +
-              Math.cos(φ1) * Math.cos(φ2) *
-              Math.sin(Δλ/2) * Math.sin(Δλ/2);
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+    const φ1 = (p1.lat * Math.PI) / 180;
+    const φ2 = (p2.lat * Math.PI) / 180;
+    const Δφ = ((p2.lat - p1.lat) * Math.PI) / 180;
+    const Δλ = ((p2.lng - p1.lng) * Math.PI) / 180;
+    const a =
+      Math.sin(Δφ / 2) * Math.sin(Δφ / 2) +
+      Math.cos(φ1) * Math.cos(φ2) * Math.sin(Δλ / 2) * Math.sin(Δλ / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
     return R * c;
   }
 
@@ -513,21 +539,19 @@ function InnerMapController({
   // Calculate true minimum perpendicular distance from user to route path segments
   function getMinDistanceToRoutePath(
     user: { lat: number; lng: number },
-    path: google.maps.LatLng[]
+    path: Array<{ lat: number; lng: number }>
   ): number {
     if (!path || path.length === 0) return Infinity;
     if (path.length === 1) {
-      return getDistance(user, { lat: path[0].lat(), lng: path[0].lng() });
+      return getDistance(user, path[0]);
     }
 
     let min = Infinity;
     for (let i = 0; i < path.length - 1; i++) {
-      const p1 = { lat: path[i].lat(), lng: path[i].lng() };
-      const p2 = { lat: path[i + 1].lat(), lng: path[i + 1].lng() };
-      const d = getDistanceToSegmentMeters(user, p1, p2);
+      const d = getDistanceToSegmentMeters(user, path[i], path[i + 1]);
       if (d < min) {
         min = d;
-        if (min < 3) return min; // If within 3m of road center, user is perfectly on route
+        if (min < 5) return min;
       }
     }
     return min;
@@ -536,154 +560,272 @@ function InnerMapController({
   // Dynamic zoom based on approach distance to destination (18, 19, 20)
   function getNavigationZoomByDistance(distanceMeters: number): number {
     if (distanceMeters <= 100) {
-      return 20; // Chegada / muito próximo
+      return 20;
     } else if (distanceMeters <= 400) {
-      return 19; // Aproximação média
+      return 19;
     } else {
-      return 18; // Distância maior
+      return 18;
     }
   }
 
-  // Initialize directions service & renderer
+  const speakText = (text: string) => {
+    if (typeof window === 'undefined' || !window.speechSynthesis || !text) return;
+    const now = Date.now();
+    if (now - lastSpokenTimeRef.current < 2000) return;
+    lastSpokenTimeRef.current = now;
+    try {
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = 'pt-BR';
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      // Ignore speech synthesis errors on restricted WebViews
+    }
+  };
+
+  // Cleanup polylines on unmount
+  useEffect(() => {
+    return () => {
+      clearRoutePolylines();
+    };
+  }, []);
+
+  const lastRoutedTargetRef = useRef<{ lat: number; lng: number } | null>(null);
+  const lastManualRecalcCountRef = useRef<number>(0);
+
+  // Compute route via modern Routes API (Route.computeRoutes) with safe off-route recalculation
   useEffect(() => {
     if (!routesLib || !map) return;
-    if (!directionsService) setDirectionsService(new routesLib.DirectionsService());
-    if (!directionsRenderer) {
-      setDirectionsRenderer(new routesLib.DirectionsRenderer({
-        map,
-        suppressMarkers: true,
-        polylineOptions: {
-          strokeColor: '#1d4ed8',
-          strokeWeight: 10,
-          strokeOpacity: 0.9,
-          zIndex: 50
-        }
-      }));
-    }
-  }, [routesLib, map, directionsService, directionsRenderer]);
-
-  const lastRoutedTargetRef = useRef<{lat: number, lng: number} | null>(null);
-
-  // Handle routing with fast, low-threshold off-route recalculation
-  useEffect(() => {
-    if (!directionsService || !directionsRenderer) return;
 
     if (!navigationTarget || !userLocation) {
-      directionsRenderer.setDirections({ routes: [] });
-      setDirectionsResult(null);
+      clearRoutePolylines();
+      setActiveRoute(null);
       lastRoutedTargetRef.current = null;
       setIsRecalculating(false);
       isRoutingInProgressRef.current = false;
       return;
     }
 
-    // Check if target changed
-    const targetChanged = (
-      !lastRoutedTargetRef.current || 
-      lastRoutedTargetRef.current.lat !== navigationTarget.lat || 
-      lastRoutedTargetRef.current.lng !== navigationTarget.lng
-    );
+    const manualTriggered = manualRecalcCount !== lastManualRecalcCountRef.current;
+    lastManualRecalcCountRef.current = manualRecalcCount;
 
-    // Precise segment-based off-route detection (threshold reduced to 16 meters for ultra-fast recalculation)
+    const targetChanged =
+      !lastRoutedTargetRef.current ||
+      lastRoutedTargetRef.current.lat !== navigationTarget.lat ||
+      lastRoutedTargetRef.current.lng !== navigationTarget.lng;
+
+    // Off-route detection with realistic mobile GPS threshold (45m)
     let isOffRoute = false;
-    if (directionsResult && directionsResult.routes[0]?.overview_path) {
-      const path = directionsResult.routes[0].overview_path;
-      const minSegmentDistance = getMinDistanceToRoutePath(userLocation, path);
-      
-      // If user is more than 16m away from the road polyline, trigger fast recalculation
-      if (minSegmentDistance > 16) {
+    const currentRoute = activeRouteRef.current;
+    if (currentRoute && !currentRoute.isFallback && currentRoute.path.length > 1) {
+      const minSegmentDistance = getMinDistanceToRoutePath(userLocation, currentRoute.path);
+      if (minSegmentDistance > 45) {
         isOffRoute = true;
       }
     }
 
-    if (!targetChanged && !isOffRoute && directionsResult) {
+    if (!targetChanged && !isOffRoute && !manualTriggered && currentRoute) {
       return;
     }
 
-    // Avoid duplicate concurrent routing requests or flooding (cooldown: 1200ms)
     const now = Date.now();
-    if (isRoutingInProgressRef.current && (now - lastRecalculateTimeRef.current < 4000)) {
+    if (isRoutingInProgressRef.current && now - lastRecalculateTimeRef.current < 8000) {
       return;
     }
-    if (!targetChanged && (now - lastRecalculateTimeRef.current < 1200)) {
+    if (!targetChanged && !manualTriggered && now - lastRecalculateTimeRef.current < 10000) {
       return;
     }
 
+    let cancelled = false;
     lastRecalculateTimeRef.current = now;
     isRoutingInProgressRef.current = true;
     lastRoutedTargetRef.current = { lat: navigationTarget.lat, lng: navigationTarget.lng };
 
-    if (isOffRoute) {
+    if (isOffRoute || manualTriggered) {
       setIsRecalculating(true);
-      if (voiceEnabled && window.speechSynthesis) {
-        window.speechSynthesis.cancel();
-        const recalcUtterance = new SpeechSynthesisUtterance("Recalculando rota...");
-        recalcUtterance.lang = 'pt-BR';
-        recalcUtterance.rate = 1.1; // slightly faster for quick responsiveness
-        window.speechSynthesis.speak(recalcUtterance);
+      if (voiceEnabled && now - lastRecalcSpeechTimeRef.current > 12000) {
+        lastRecalcSpeechTimeRef.current = now;
+        speakText('Recalculando rota.');
       }
     }
 
-    directionsService.route({
-      origin: { lat: userLocation.lat, lng: userLocation.lng },
-      destination: { lat: navigationTarget.lat, lng: navigationTarget.lng },
-      travelMode: google.maps.TravelMode.DRIVING,
-      provideRouteAlternatives: true
-    }).then(response => {
-      directionsRenderer.setDirections(response);
-      setDirectionsResult(response);
-      setCurrentStepIndex(0);
-      lastSpokenStepRef.current = -1;
-      setIsRecalculating(false);
+    const originCoords = { lat: userLocation.lat, lng: userLocation.lng };
+    const destCoords = { lat: navigationTarget.lat, lng: navigationTarget.lng };
+
+    const computeModernRoute = async () => {
+      try {
+        if (!routesLib.Route?.computeRoutes) {
+          throw new Error('Route.computeRoutes unavailable');
+        }
+
+        const { routes } = await routesLib.Route.computeRoutes({
+          origin: originCoords,
+          destination: destCoords,
+          travelMode: 'DRIVING',
+          language: 'pt-BR',
+          region: 'br',
+          fields: ['path', 'distanceMeters', 'durationMillis', 'localizedValues', 'viewport', 'legs'],
+          internalUsageAttributionIds: ['gmp_mcp_codeassist_v1_aistudio'],
+        });
+
+        if (cancelled) return;
+
+        if (!routes || routes.length === 0) {
+          throw new Error('No routes returned');
+        }
+
+        const route = routes[0];
+        clearRoutePolylines();
+
+        const newPolylines = route.createPolylines();
+        newPolylines.forEach((polyline) => {
+          polyline.setOptions({
+            strokeColor: '#1d4ed8',
+            strokeWeight: 9,
+            strokeOpacity: 0.9,
+            zIndex: 50,
+          });
+          polyline.setMap(map);
+        });
+        routePolylinesRef.current = newPolylines;
+
+        const leg = route.legs?.[0];
+        const rawPath: any[] = (route.path && route.path.length > 0 ? route.path : leg?.path) || [];
+        const path = rawPath.map((pt: any) => ({
+          lat: typeof pt.lat === 'function' ? pt.lat() : Number(pt.lat),
+          lng: typeof pt.lng === 'function' ? pt.lng() : Number(pt.lng),
+        }));
+
+        const steps: ActiveNavStep[] = (leg?.steps || []).map((s: any) => {
+          const endLoc = s.endLocation;
+          return {
+            instructions: s.instructions || 'Siga em frente',
+            maneuver: s.maneuver || '',
+            endLat: typeof endLoc?.lat === 'function' ? endLoc.lat() : Number(endLoc?.lat ?? destCoords.lat),
+            endLng: typeof endLoc?.lng === 'function' ? endLoc.lng() : Number(endLoc?.lng ?? destCoords.lng),
+            distanceText:
+              s.localizedValues?.distance ||
+              (s.distanceMeters
+                ? s.distanceMeters < 1000
+                  ? `${Math.round(s.distanceMeters)} m`
+                  : `${(s.distanceMeters / 1000).toFixed(1)} km`
+                : ''),
+            durationText:
+              s.localizedValues?.staticDuration ||
+              (s.staticDurationMillis ? `${Math.max(1, Math.round(s.staticDurationMillis / 60000))} min` : ''),
+          };
+        });
+
+        const totalMeters = route.distanceMeters ?? leg?.distanceMeters ?? getDistance(originCoords, destCoords);
+        const durationMillis = route.durationMillis ?? leg?.durationMillis ?? 0;
+        const durationSeconds = durationMillis > 0 ? Math.round(durationMillis / 1000) : Math.max(60, Math.round(totalMeters / 8.33));
+
+        const distanceText =
+          route.localizedValues?.distance ||
+          leg?.localizedValues?.distance ||
+          (totalMeters < 1000 ? `${Math.round(totalMeters)} m` : `${(totalMeters / 1000).toFixed(1)} km`);
+
+        const durationText =
+          route.localizedValues?.duration ||
+          leg?.localizedValues?.duration ||
+          `${Math.max(1, Math.round(durationSeconds / 60))} min`;
+
+        setActiveRoute({
+          path,
+          distanceText,
+          durationText,
+          durationSeconds,
+          steps:
+            steps.length > 0
+              ? steps
+              : [
+                  {
+                    instructions: 'Siga em direção ao destino',
+                    maneuver: '',
+                    endLat: destCoords.lat,
+                    endLng: destCoords.lng,
+                    distanceText,
+                    durationText,
+                  },
+                ],
+        });
+        setCurrentStepIndex(0);
+        lastSpokenStepRef.current = -1;
+      } catch (e) {
+        if (cancelled) return;
+        console.error('Routes API error:', e);
+        clearRoutePolylines();
+        const directMeters = getDistance(originCoords, destCoords);
+        const distText =
+          directMeters < 1000 ? `${Math.round(directMeters)} m` : `${(directMeters / 1000).toFixed(1)} km`;
+        const estSeconds = Math.max(60, Math.round(directMeters / 8.33));
+        const durText = `${Math.max(1, Math.round(estSeconds / 60))} min`;
+
+        // Fallback direct-line route so UI stays responsive without retry loops
+        setActiveRoute({
+          path: [originCoords, destCoords],
+          distanceText: distText,
+          durationText: durText,
+          durationSeconds: estSeconds,
+          steps: [
+            {
+              instructions: 'Siga em direção ao destino marcado no mapa',
+              maneuver: '',
+              endLat: destCoords.lat,
+              endLng: destCoords.lng,
+              distanceText: distText,
+              durationText: durText,
+            },
+          ],
+          isFallback: true,
+        });
+        setCurrentStepIndex(0);
+        if (targetChanged || manualTriggered) {
+          showToast?.('Não foi possível obter rota detalhada; exibindo direção direta.');
+        }
+      } finally {
+        if (!cancelled) {
+          setIsRecalculating(false);
+          isRoutingInProgressRef.current = false;
+        }
+      }
+    };
+
+    computeModernRoute();
+
+    return () => {
+      cancelled = true;
       isRoutingInProgressRef.current = false;
-    }).catch(e => {
-      console.error("Routing error:", e);
-      lastRoutedTargetRef.current = null; // allow retry
-      setIsRecalculating(false);
-      isRoutingInProgressRef.current = false;
-      if (showToast) showToast('Erro ao calcular rota via Google Directions');
-    });
-  }, [navigationTarget, directionsService, directionsRenderer, userLocation?.lat, userLocation?.lng, voiceEnabled, showToast]);
+    };
+  }, [navigationTarget, routesLib, map, userLocation?.lat, userLocation?.lng, voiceEnabled, manualRecalcCount]);
 
   // Handle Pro Turn-by-Turn logic
   useEffect(() => {
-    if (!directionsResult || !userLocation || !navigationTarget) return;
-    
-    const steps = directionsResult.routes[0]?.legs[0]?.steps;
-    if (!steps || currentStepIndex >= steps.length) return;
-    
-    const currentStep = steps[currentStepIndex];
-    if (!currentStep?.end_location) return;
+    if (!activeRoute || !userLocation || !navigationTarget) return;
 
-    const stepEnd = { lat: currentStep.end_location.lat(), lng: currentStep.end_location.lng() };
+    const steps = activeRoute.steps;
+    if (!steps || currentStepIndex >= steps.length) return;
+
+    const currentStep = steps[currentStepIndex];
+    const stepEnd = { lat: currentStep.endLat, lng: currentStep.endLng };
     const distToStepEnd = getDistance(userLocation, stepEnd);
 
-    // VOICE LOGIC: Proximity alerts
     if (voiceEnabled) {
       const stepText = stripHtml(currentStep.instructions);
       if (lastSpokenStepRef.current !== currentStepIndex) {
         lastSpokenStepRef.current = currentStepIndex;
         speakText(stepText);
-      } else if (distToStepEnd < 150 && distToStepEnd > 120 && !lastSpokenProximityRef.current) {
+      } else if (distToStepEnd < 150 && distToStepEnd > 110 && !lastSpokenProximityRef.current) {
         lastSpokenProximityRef.current = true;
         speakText(`Em 150 metros, ${stepText}`);
       }
     }
 
-    if (distToStepEnd < 20 && currentStepIndex < steps.length - 1) {
-      setCurrentStepIndex(prev => prev + 1);
+    if (distToStepEnd < 25 && currentStepIndex < steps.length - 1) {
+      setCurrentStepIndex((prev) => prev + 1);
       lastSpokenProximityRef.current = false;
     }
-  }, [userLocation, directionsResult, currentStepIndex, voiceEnabled, navigationTarget]);
-
-  const speakText = (text: string) => {
-    if (window.speechSynthesis) {
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.lang = 'pt-BR';
-      window.speechSynthesis.speak(utterance);
-    }
-  };
+  }, [userLocation?.lat, userLocation?.lng, activeRoute, currentStepIndex, voiceEnabled, navigationTarget]);
 
   const [lastSpokenProximityRef, setLastSpokenProximityRef] = useState(false);
   const [showSteps, setShowSteps] = useState(false);
@@ -720,78 +862,89 @@ function InnerMapController({
   }, [map, onZoomChange]);
 
   const isProgrammaticPanRef = useRef(false);
+  const programmaticTimerRef = useRef<number | null>(null);
+
+  const markProgrammaticCamera = (durationMs = 350) => {
+    isProgrammaticPanRef.current = true;
+    if (programmaticTimerRef.current !== null) {
+      window.clearTimeout(programmaticTimerRef.current);
+    }
+    programmaticTimerRef.current = window.setTimeout(() => {
+      isProgrammaticPanRef.current = false;
+      programmaticTimerRef.current = null;
+    }, durationMs);
+  };
+
+  const getOffsetLatLng = (latLng: { lat: number; lng: number }, targetZoom: number) => {
+    if (!map) return latLng;
+    try {
+      const projection = map.getProjection();
+      if (projection) {
+        const point = projection.fromLatLngToPoint(new google.maps.LatLng(latLng.lat, latLng.lng));
+        if (point) {
+          const scale = Math.pow(2, targetZoom);
+          const mapDiv = map.getDiv();
+          const height = mapDiv ? mapDiv.clientHeight : 800;
+          const pixelOffsetDown = height * (1 / 6);
+          const worldPoint = new google.maps.Point(point.x, point.y - pixelOffsetDown / scale);
+          const shiftedLatLng = projection.fromPointToLatLng(worldPoint);
+          if (shiftedLatLng) {
+            return { lat: shiftedLatLng.lat(), lng: shiftedLatLng.lng() };
+          }
+        }
+      }
+    } catch {
+      // Fallback to exact coordinates
+    }
+    return latLng;
+  };
 
   const safePanTo = (latLng: { lat: number; lng: number }, withOffset = false) => {
     if (!map) return;
-    isProgrammaticPanRef.current = true;
-    
+    markProgrammaticCamera(350);
     if (withOffset) {
-      // Offset center slightly south/down so user appears in the lower third for better ahead view
-      try {
-        const projection = map.getProjection();
-        const zoom = map.getZoom() || 19;
-        if (projection) {
-          const point = projection.fromLatLngToPoint(new google.maps.LatLng(latLng.lat, latLng.lng));
-          if (point) {
-            const scale = Math.pow(2, zoom);
-            // Screen divided into 3 parts vertically. Marker fixed on line between 2nd and 3rd section (66.7% down, so offset worldPoint downward by 1/6 of screen height in pixels)
-            const mapDiv = map.getDiv();
-            const height = mapDiv ? mapDiv.clientHeight : 800;
-            const pixelOffsetDown = height * (1 / 6); 
-            // Subtracting from y moves the world point north, which pans the map north, pushing the user marker DOWN on the screen
-            const worldPoint = new google.maps.Point(point.x, point.y - (pixelOffsetDown / scale) * (scale / Math.pow(2, zoom)));
-            const shiftedLatLng = projection.fromPointToLatLng(worldPoint);
-            if (shiftedLatLng) {
-              map.panTo(shiftedLatLng);
-            } else {
-              map.panTo(latLng);
-            }
-          } else {
-            map.panTo(latLng);
-          }
-        } else {
-          map.panTo(latLng);
-        }
-      } catch {
-        map.panTo(latLng);
-      }
+      const zoom = map.getZoom() || 19;
+      map.panTo(getOffsetLatLng(latLng, zoom));
     } else {
       map.panTo(latLng);
     }
-    
-    setTimeout(() => {
-      isProgrammaticPanRef.current = false;
-    }, 300);
   };
 
-  // Native map listeners for drag start/movement
+  // Native map listeners for user drag start
   useEffect(() => {
     if (!map) return;
-    const handleDrag = () => {
+    const handleDragStart = () => {
+      if (isProgrammaticPanRef.current) return;
       setIsFollowingUser(false);
       if (onMapDragStart) {
         onMapDragStart();
       }
     };
 
-    const dragStartListener = map.addListener('dragstart', handleDrag);
-    const dragListener = map.addListener('drag', handleDrag);
+    const dragStartListener = map.addListener('dragstart', handleDragStart);
 
     return () => {
       google.maps.event.removeListener(dragStartListener);
-      google.maps.event.removeListener(dragListener);
     };
   }, [map, onMapDragStart]);
 
   // Current map heading state
   const [currentMapHeading, setCurrentMapHeading] = useState(0);
+  const currentMapHeadingRef = useRef(0);
 
   useEffect(() => {
     if (!map) return;
     const headingListener = map.addListener('heading_changed', () => {
-      const h = map.getHeading() || 0;
-      setCurrentMapHeading(Math.round(h));
-      if (onMapHeadingChange) onMapHeadingChange(h);
+      const rawH = map.getHeading() || 0;
+      const h = ((Math.round(rawH) % 360) + 360) % 360;
+      if (shortestAngleDiff(h, currentMapHeadingRef.current) >= 2) {
+        currentMapHeadingRef.current = h;
+        setCurrentMapHeading(h);
+        // Only notify parent when user manually rotates map (avoid camera feedback loop)
+        if (!isProgrammaticPanRef.current && onMapHeadingChange) {
+          onMapHeadingChange(h);
+        }
+      }
     });
     return () => {
       google.maps.event.removeListener(headingListener);
@@ -801,19 +954,18 @@ function InnerMapController({
   // Align / reset map to North (pointing straight UP: 0° heading, 0° tilt)
   const resetToNorth = () => {
     if (!map) return;
+    markProgrammaticCamera(400);
     try {
       if (typeof (map as any).moveCamera === 'function') {
         (map as any).moveCamera({ heading: 0, tilt: 0 });
-      }
-      if (typeof map.setHeading === 'function') {
-        map.setHeading(0);
-      }
-      if (typeof map.setTilt === 'function') {
-        map.setTilt(0);
+      } else {
+        if (typeof map.setHeading === 'function') map.setHeading(0);
+        if (typeof map.setTilt === 'function') map.setTilt(0);
       }
     } catch (e) {
       console.error('Error resetting north:', e);
     }
+    currentMapHeadingRef.current = 0;
     setCurrentMapHeading(0);
     if (onMapHeadingChange) onMapHeadingChange(0);
   };
@@ -846,47 +998,115 @@ function InnerMapController({
     }
   }, [focusLocationTrigger, map]);
 
-  // Dynamic map auto-centering & heading rotation following user location when isFollowingUser is active
+  // Throttled atomic camera following during navigation & tracking
   const lastAppliedHeadingRef = useRef<number>(-999);
-  useEffect(() => {
-    if (!map || !userLocation) return;
+  const lastCameraUpdateTimeRef = useRef<number>(0);
+  const lastCameraPosRef = useRef<{ lat: number; lng: number } | null>(null);
+  const lastCameraZoomRef = useRef<number | null>(null);
+  const lastCameraTiltRef = useRef<number | null>(null);
 
-    if (isFollowingUser) {
-      if (navigationTarget) {
-        safePanTo({ lat: userLocation.lat, lng: userLocation.lng }, true);
-        const dist = getDistance(userLocation, navigationTarget);
-        const dynamicZoom = getNavigationZoomByDistance(dist);
-        map.setZoom(dynamicZoom);
-        map.setTilt(45);
-      } else {
-        safePanTo({ lat: userLocation.lat, lng: userLocation.lng }, false);
-      }
-      
-      const effectiveHeading = mapHeading ?? userLocation.heading;
-      if (effectiveHeading !== undefined && effectiveHeading !== null && !isNaN(effectiveHeading)) {
-        if (Math.abs(effectiveHeading - lastAppliedHeadingRef.current) >= 0.5) {
-          lastAppliedHeadingRef.current = effectiveHeading;
-          if (typeof (map as any).moveCamera === 'function') {
-            (map as any).moveCamera({ heading: effectiveHeading });
-          } else if (typeof map.setHeading === 'function') {
-            map.setHeading(effectiveHeading);
-          }
-        }
+  useEffect(() => {
+    if (!map || !userLocation || !isFollowingUser) return;
+
+    const now = Date.now();
+    const minInterval = navigationTarget ? 400 : 500;
+    if (now - lastCameraUpdateTimeRef.current < minInterval) {
+      return;
+    }
+
+    const rawHeading = mapHeading ?? userLocation.heading;
+    const normalizedHeading =
+      rawHeading !== undefined && rawHeading !== null && !isNaN(rawHeading)
+        ? ((Math.round(rawHeading) % 360) + 360) % 360
+        : null;
+
+    const posMovedMeters = lastCameraPosRef.current
+      ? getDistance(lastCameraPosRef.current, userLocation)
+      : Infinity;
+
+    const targetZoom = navigationTarget
+      ? getNavigationZoomByDistance(getDistance(userLocation, navigationTarget))
+      : undefined;
+    const targetTilt = navigationTarget ? 45 : undefined;
+
+    const headingChanged =
+      normalizedHeading !== null &&
+      (lastAppliedHeadingRef.current === -999 ||
+        shortestAngleDiff(normalizedHeading, lastAppliedHeadingRef.current) >= 3);
+    const zoomChanged = targetZoom !== undefined && lastCameraZoomRef.current !== targetZoom;
+    const tiltChanged = targetTilt !== undefined && lastCameraTiltRef.current !== targetTilt;
+
+    if (posMovedMeters < 2 && !headingChanged && !zoomChanged && !tiltChanged) {
+      return;
+    }
+
+    lastCameraUpdateTimeRef.current = now;
+    lastCameraPosRef.current = { lat: userLocation.lat, lng: userLocation.lng };
+    if (normalizedHeading !== null) lastAppliedHeadingRef.current = normalizedHeading;
+    if (targetZoom !== undefined) lastCameraZoomRef.current = targetZoom;
+    if (targetTilt !== undefined) lastCameraTiltRef.current = targetTilt;
+
+    markProgrammaticCamera(350);
+
+    const centerToApply = navigationTarget
+      ? getOffsetLatLng(
+          { lat: userLocation.lat, lng: userLocation.lng },
+          targetZoom ?? map.getZoom() ?? 18
+        )
+      : { lat: userLocation.lat, lng: userLocation.lng };
+
+    if (typeof (map as any).moveCamera === 'function') {
+      const cameraOptions: google.maps.CameraOptions = { center: centerToApply };
+      if (targetZoom !== undefined) cameraOptions.zoom = targetZoom;
+      if (targetTilt !== undefined) cameraOptions.tilt = targetTilt;
+      if (normalizedHeading !== null) cameraOptions.heading = normalizedHeading;
+      (map as any).moveCamera(cameraOptions);
+    } else {
+      map.panTo(centerToApply);
+      if (zoomChanged && targetZoom !== undefined) map.setZoom(targetZoom);
+      if (tiltChanged && targetTilt !== undefined) map.setTilt(targetTilt);
+      if (headingChanged && normalizedHeading !== null && typeof map.setHeading === 'function') {
+        map.setHeading(normalizedHeading);
       }
     }
   }, [userLocation?.lat, userLocation?.lng, userLocation?.heading, mapHeading, map, navigationTarget, isFollowingUser]);
 
-  // Reverse geocode using official Google Geocoder API
-  useEffect(() => {
-    if (!userLocation || typeof google === 'undefined' || !google.maps?.Geocoder) return;
+  // Throttled reverse geocode (skipped while navigating to avoid API/render overhead)
+  const lastGeocodedLocRef = useRef<{ lat: number; lng: number } | null>(null);
+  const lastGeocodeTimeRef = useRef<number>(0);
 
-    const geocoder = new google.maps.Geocoder();
-    geocoder.geocode({ location: { lat: userLocation.lat, lng: userLocation.lng } }, (results, status) => {
-      if (status === 'OK' && results && results[0]) {
-        setCurrentStreetName(results[0].formatted_address);
+  useEffect(() => {
+    if (!userLocation || navigationTarget || typeof google === 'undefined') return;
+
+    const now = Date.now();
+    if (now - lastGeocodeTimeRef.current < 20000) return;
+    if (lastGeocodedLocRef.current && getDistance(lastGeocodedLocRef.current, userLocation) < 50) {
+      return;
+    }
+
+    lastGeocodeTimeRef.current = now;
+    lastGeocodedLocRef.current = { lat: userLocation.lat, lng: userLocation.lng };
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const geocodingLib = (await google.maps.importLibrary('geocoding')) as google.maps.GeocodingLibrary;
+        const geocoder = new geocodingLib.Geocoder();
+        const { results } = await geocoder.geocode({
+          location: { lat: userLocation.lat, lng: userLocation.lng },
+        });
+        if (!cancelled && results && results[0]) {
+          setCurrentStreetName(results[0].formatted_address);
+        }
+      } catch {
+        // Ignore reverse geocoding failures
       }
-    });
-  }, [userLocation?.lat, userLocation?.lng]);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [userLocation?.lat, userLocation?.lng, navigationTarget]);
 
   // Stable user location ref to prevent continuous GPS updates from re-triggering search
   const userLocationRef = useRef(userLocation);
@@ -894,253 +1114,452 @@ function InnerMapController({
     userLocationRef.current = userLocation;
   }, [userLocation]);
 
-  // Execute text search using Places API (New)
+  // Execute text & address search using Places API (New) with AutocompleteSuggestion and Geocoding fallback
   const lastExecutedSearchRef = useRef<string>('');
   const isExecutingSearchRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (!placesLib || !placesLib.Place || !map) return;
-    
-    if (!searchQuery) {
+
+    if (!searchQuery || !searchQuery.trim()) {
       onSearchResultsUpdate([]);
       lastExecutedSearchRef.current = '';
+      isExecutingSearchRef.current = false;
       return;
     }
 
-    const searchKey = `${searchQuery.trim().toLowerCase()}_${searchRadiusMeters}`;
+    const trimmedQuery = searchQuery.trim();
+    const searchKey = `${trimmedQuery.toLowerCase()}_${searchRadiusMeters}_${searchSubmitTrigger}`;
     if (lastExecutedSearchRef.current === searchKey) {
       return;
     }
     lastExecutedSearchRef.current = searchKey;
+
+    let cancelled = false;
     isExecutingSearchRef.current = true;
+    setIsScanning(true);
 
-    try {
-      const currentUserPos = userLocationRef.current;
-      const centerCoords = currentUserPos 
-        ? { lat: currentUserPos.lat, lng: currentUserPos.lng } 
-        : (map.getCenter() ? { lat: map.getCenter()!.lat(), lng: map.getCenter()!.lng() } : { lat: -23.5505, lng: -46.6333 });
+    const radius = searchRadiusMeters || 1500;
+    const maxRadiusLimit = Math.max(radius * 1.5, 3000);
+    const mapCenter = map.getCenter();
+    const mapCenterCoords = mapCenter ? { lat: mapCenter.lat(), lng: mapCenter.lng() } : null;
+    const userCoords = userLocationRef.current
+      ? { lat: userLocationRef.current.lat, lng: userLocationRef.current.lng }
+      : null;
 
-      const radius = searchRadiusMeters || 1500;
-      const searchLatDelta = radius / 111320;
-      const searchLngDelta = radius / (111320 * Math.cos((centerCoords.lat * Math.PI) / 180));
+    // Anchor search around current user coordinate unless user intentionally panned far away
+    const centerCoords = userCoords
+      ? (mapCenterCoords && getDistance(userCoords, mapCenterCoords) > maxRadiusLimit * 2
+          ? mapCenterCoords
+          : userCoords)
+      : (mapCenterCoords ?? { lat: -23.5505, lng: -46.6333 });
 
-      const normalizedQuery = searchQuery.trim().toLowerCase();
-      let queryText = searchQuery;
-      // Keyword expansion for construction materials & related
-      if (
-        normalizedQuery.includes('constru') || 
-        normalizedQuery.includes('material de') || 
-        normalizedQuery.includes('ferragem') || 
-        normalizedQuery.includes('madeira') || 
-        normalizedQuery.includes('tinta') || 
-        normalizedQuery.includes('gesso') || 
-        normalizedQuery.includes('cimento') || 
-        normalizedQuery.includes('tijolo') || 
-        normalizedQuery.includes('encanamento') || 
-        normalizedQuery.includes('reforma') || 
-        normalizedQuery.includes('obra') ||
-        normalizedQuery.includes('hidraul') ||
-        normalizedQuery.includes('eletric')
-      ) {
-        queryText = 'material de construção depósito ferragens madeireira tintas ferramentas hidraulica eletrica';
-      } else if (normalizedQuery === 'boate' || normalizedQuery === 'boates') {
-        queryText = 'boate balada casa noturna nightclub danceteria';
-      } else if (normalizedQuery === 'balada' || normalizedQuery === 'baladas') {
-        queryText = 'balada boate casa noturna nightclub';
+    const normalizedQuery = trimmedQuery.toLowerCase();
+
+    const isAddressQuery =
+      /\b(rua|r\.|av|av\.|avenida|alameda|al\.|travessa|tv\.|estrada|est\.|rodovia|rod\.|pra[cç]a|largo|viaduto|viela|beco|cep|marginal|quadra|loteamento)\b/i.test(normalizedQuery) ||
+      /\d{5}-?\d{3}/.test(normalizedQuery) ||
+      /,\s*\d+/.test(normalizedQuery) ||
+      (/\s+\d{1,5}(?:\s|$|,|-)/.test(normalizedQuery) && !/\b24h\b/i.test(normalizedQuery)) ||
+      normalizedQuery.includes(',');
+
+    const isGenericCategoryQuery = [
+      'supermercado', 'mercado', 'posto', 'gasolina', 'bar', 'boteco',
+      'restaurante', 'padaria', 'cafeteria', 'cafe', 'café', 'farmacia',
+      'farmácia', 'shopping', 'boate', 'balada', 'oficina', 'hotel', 'parque',
+      'hospital', 'academia', 'estacionamento', 'pet shop'
+    ].includes(normalizedQuery);
+
+    let queryText = trimmedQuery;
+    if (
+      normalizedQuery.includes('constru') ||
+      normalizedQuery.includes('material de') ||
+      normalizedQuery.includes('ferragem') ||
+      normalizedQuery.includes('madeira') ||
+      normalizedQuery.includes('tinta') ||
+      normalizedQuery.includes('gesso') ||
+      normalizedQuery.includes('cimento') ||
+      normalizedQuery.includes('tijolo') ||
+      normalizedQuery.includes('encanamento') ||
+      normalizedQuery.includes('reforma') ||
+      normalizedQuery.includes('obra') ||
+      normalizedQuery.includes('hidraul') ||
+      normalizedQuery.includes('eletric')
+    ) {
+      queryText = 'material de construção depósito ferragens madeireira tintas ferramentas hidraulica eletrica';
+    } else if (normalizedQuery === 'boate' || normalizedQuery === 'boates') {
+      queryText = 'boate balada casa noturna nightclub danceteria';
+    } else if (normalizedQuery === 'balada' || normalizedQuery === 'baladas') {
+      queryText = 'balada boate casa noturna nightclub';
+    }
+
+    const mapPlaceToPin = (p: any, idx: number): MapPinType => {
+      let photoUrl: string | undefined = undefined;
+      try {
+        if (p.photos && p.photos.length > 0) {
+          const ph = p.photos[0] as any;
+          if (typeof ph.getURI === 'function') {
+            photoUrl = ph.getURI({ maxWidth: 600, maxHeight: 400 });
+          } else if (typeof ph.getUrl === 'function') {
+            photoUrl = ph.getUrl({ maxWidth: 600, maxHeight: 400 });
+          }
+        }
+      } catch (e) {
+        console.error('Error fetching photo URI', e);
       }
 
-      placesLib.Place.searchByText({
-        textQuery: queryText,
-        fields: ['displayName', 'location', 'formattedAddress', 'rating', 'userRatingCount', 'internationalPhoneNumber', 'websiteURI', 'photos', 'id', 'priceLevel', 'editorialSummary', 'types', 'regularOpeningHours', 'currentOpeningHours', 'googleMapsURI'],
-        locationRestriction: {
-          north: centerCoords.lat + searchLatDelta,
-          south: centerCoords.lat - searchLatDelta,
-          east: centerCoords.lng + searchLngDelta,
-          west: centerCoords.lng - searchLngDelta,
-        },
-        maxResultCount: 20,
-      }).then(({ places }) => {
-        let validPlaces = places ? places.filter((p: any) => {
-          if (!p.location) return false;
-          const dist = getDistance(centerCoords, { lat: p.location.lat(), lng: p.location.lng() });
-          if (dist > radius) return false;
+      let priceEst = 'R$ 30 - R$ 60 por pessoa';
+      if (p.priceLevel) {
+        const pl = String(p.priceLevel).toUpperCase();
+        if (pl.includes('INEXPENSIVE') || pl === '1') priceEst = 'R$ 15 - R$ 30 por pessoa';
+        else if (pl.includes('MODERATE') || pl === '2') priceEst = 'R$ 40 - R$ 80 por pessoa';
+        else if (pl.includes('EXPENSIVE') || pl === '3' || pl === '4') priceEst = 'R$ 90 - R$ 200+ por pessoa';
+      }
 
-          const nameLower = (p.displayName || '').toLowerCase();
+      const rawDisplayName = p.displayName?.text || p.displayName || p.name || '';
+      const nameStr = String(rawDisplayName || p.formattedAddress || trimmedQuery || 'Local sem nome');
+      const nameLower = nameStr.toLowerCase();
+      const lat = typeof p.location?.lat === 'function' ? p.location.lat() : (p.location?.lat || 0);
+      const lng = typeof p.location?.lng === 'function' ? p.location.lng() : (p.location?.lng || 0);
 
-          // Only apply negative exclusion filters if the query is a generic broad category search (not a specific business name like "Avelinos Car")
-          const isGenericCategoryQuery = ['supermercado', 'mercado', 'posto', 'gasolina', 'bar', 'boteco', 'restaurante'].includes(normalizedQuery);
-          if (isGenericCategoryQuery) {
-            if (normalizedQuery === 'supermercado' || normalizedQuery === 'mercado') {
-              if (nameLower.includes('posto') || nameLower.includes('gasolina') || nameLower.includes('bar') || nameLower.includes('boteco') || nameLower.includes('pub')) {
-                return false;
-              }
-            }
-            if (normalizedQuery === 'posto' || normalizedQuery === 'gasolina') {
-              if (nameLower.includes('supermercado') || nameLower.includes('mercado') || nameLower.includes('bar') || nameLower.includes('restaurante')) {
-                return false;
-              }
-            }
-            if (normalizedQuery === 'bar') {
-              if (nameLower.includes('supermercado') || nameLower.includes('mercado') || nameLower.includes('posto') || nameLower.includes('gasolina')) {
-                return false;
-              }
-            }
-          }
+      photoUrl = getPlacePhoto(nameStr, photoUrl, { lat, lng });
+      const types: string[] = p.types || [];
 
-          return true;
-        }) : [];
+      let placeCategory: PlaceCategory = 'Outros';
+      if (
+        nameLower.includes('car') ||
+        nameLower.includes('auto') ||
+        nameLower.includes('oficina') ||
+        nameLower.includes('veículo') ||
+        nameLower.includes('veiculo') ||
+        nameLower.includes('mecânica') ||
+        nameLower.includes('mecanica') ||
+        nameLower.includes('estética automotiva') ||
+        nameLower.includes('estetica automotiva') ||
+        nameLower.includes('lava rápido') ||
+        nameLower.includes('lava rapido') ||
+        nameLower.includes('concessionária') ||
+        nameLower.includes('concessionaria') ||
+        types.includes('car_repair') ||
+        types.includes('car_dealer') ||
+        types.includes('car_wash')
+      ) {
+        placeCategory = 'Automotivo';
+      } else if (normalizedQuery.includes('restaurante') || nameLower.includes('restaurante') || types.includes('restaurant') || types.includes('food')) {
+        placeCategory = 'Restaurante';
+      } else if (normalizedQuery.includes('padaria') || nameLower.includes('padaria') || types.includes('bakery')) {
+        placeCategory = 'Padaria';
+      } else if (normalizedQuery.includes('café') || normalizedQuery.includes('cafe') || normalizedQuery.includes('cafeteria') || nameLower.includes('café') || nameLower.includes('cafe') || types.includes('cafe')) {
+        placeCategory = 'Cafeteria';
+      } else if (normalizedQuery.includes('supermercado') || normalizedQuery.includes('mercado') || types.includes('supermarket') || types.includes('grocery_store')) {
+        placeCategory = 'Supermercado';
+      } else if (normalizedQuery.includes('farmácia') || normalizedQuery.includes('farmacia') || types.includes('pharmacy') || types.includes('drugstore')) {
+        placeCategory = 'Farmácia';
+      } else if (normalizedQuery.includes('posto') || nameLower.includes('posto') || types.includes('gas_station')) {
+        placeCategory = 'Posto de Gasolina';
+      } else if (normalizedQuery.includes('shopping') || types.includes('shopping_mall')) {
+        placeCategory = 'Shopping';
+      } else if (normalizedQuery.includes('bar') || nameLower.includes('bar') || types.includes('bar')) {
+        placeCategory = 'Bar';
+      } else if (normalizedQuery.includes('boate') || normalizedQuery.includes('balada') || nameLower.includes('boate') || types.includes('night_club')) {
+        placeCategory = 'Boate';
+      }
 
-        // Fallback: If 0 places in strict geographic box or searching for a specific business by name, search with locationBias around center
-        if (validPlaces.length === 0) {
-          placesLib.Place.searchByText({
+      const extractedHours = (p.regularOpeningHours?.weekdayDescriptions && p.regularOpeningHours.weekdayDescriptions.length > 0)
+        ? p.regularOpeningHours.weekdayDescriptions
+        : (p.currentOpeningHours?.weekdayDescriptions && p.currentOpeningHours.weekdayDescriptions.length > 0)
+          ? p.currentOpeningHours.weekdayDescriptions
+          : getDefaultOpeningHoursForCategory(placeCategory, nameStr);
+
+      const stableId = p.id || `place_${lat}_${lng}_${idx}`;
+
+      return {
+        id: stableId,
+        name: nameStr,
+        address: p.formattedAddress || '',
+        lat,
+        lng,
+        category: placeCategory,
+        rating: p.rating,
+        userRatingsTotal: p.userRatingCount,
+        phoneNumber: p.internationalPhoneNumber,
+        website: p.websiteURI,
+        priceLevel: priceEst,
+        peakHours: 'Pico das 23h00 às 04h00',
+        photoUrl,
+        placeId: p.id,
+        openingHours: extractedHours,
+        googleMapsUri: p.googleMapsURI || (p.id ? `https://www.google.com/maps/place/?q=place_id:${p.id}` : undefined),
+        description: p.editorialSummary ? (typeof p.editorialSummary === 'string' ? p.editorialSummary : p.editorialSummary.text) : undefined,
+      };
+    };
+
+    const runSearch = async () => {
+      const fields = [
+        'displayName', 'location', 'formattedAddress', 'rating', 'userRatingCount',
+        'internationalPhoneNumber', 'websiteURI', 'photos', 'id', 'priceLevel',
+        'editorialSummary', 'types', 'regularOpeningHours', 'currentOpeningHours', 'googleMapsURI'
+      ];
+
+      let pins: MapPinType[] = [];
+
+      // 1. Primary search via Places API (New) Place.searchByText
+      try {
+        if (isAddressQuery) {
+          const searchRequest: any = {
             textQuery: queryText,
-            fields: ['displayName', 'location', 'formattedAddress', 'rating', 'userRatingCount', 'internationalPhoneNumber', 'websiteURI', 'photos', 'id', 'priceLevel', 'editorialSummary', 'types', 'regularOpeningHours', 'currentOpeningHours', 'googleMapsURI'],
-            locationBias: {
-              center: centerCoords,
-              radius: Math.max(radius, 5000),
-            },
+            fields,
+            locationBias: centerCoords,
+            language: 'pt-BR',
+            region: 'br',
             maxResultCount: 20,
-          }).then(({ places: fallbackPlaces }) => {
-            if (!fallbackPlaces || fallbackPlaces.length === 0) {
-              processSearchResults([]);
-              return;
-            }
-            const fbValid = fallbackPlaces.filter((p: any) => Boolean(p.location));
-            processSearchResults(fbValid);
-          }).catch(console.error);
-          return;
-        }
-
-        processSearchResults(validPlaces);
-      }).catch(err => {
-        console.error('Search by text error:', err);
-        processSearchResults([]);
-      }).finally(() => {
-        isExecutingSearchRef.current = false;
-      });
-
-      function processSearchResults(validPlaces: any[]) {
-        const pins: MapPinType[] = validPlaces.map((p: any, idx: number) => {
-          let photoUrl = undefined;
-          try {
-            if (p.photos && p.photos.length > 0) {
-              const ph = p.photos[0] as any;
-              if (typeof ph.getURI === "function") {
-                photoUrl = ph.getURI({ maxWidth: 600, maxHeight: 400 });
-              } else if (typeof ph.getUrl === "function") {
-                photoUrl = ph.getUrl({ maxWidth: 600, maxHeight: 400 });
-              }
-            }
-          } catch (e) {
-            console.error("Error fetching photo URI", e);
-          }
-
-          // Map price level to Brazilian Real estimates
-          let priceEst = 'R$ 30 - R$ 60 por pessoa';
-          if (p.priceLevel) {
-            const pl = String(p.priceLevel).toUpperCase();
-            if (pl.includes('INEXPENSIVE') || pl === '1') priceEst = 'R$ 15 - R$ 30 por pessoa';
-            else if (pl.includes('MODERATE') || pl === '2') priceEst = 'R$ 40 - R$ 80 por pessoa';
-            else if (pl.includes('EXPENSIVE') || pl === '3' || pl === '4') priceEst = 'R$ 90 - R$ 200+ por pessoa';
-          }
-
-          // Determine category based on name, types, and search query
-          let placeCategory: PlaceCategory = 'Outros';
-          const nameStr = p.displayName?.text || p.displayName || p.name || '';
-          const nameLower = String(nameStr).toLowerCase();
-          
-          // Enrich photoUrl with fallback if needed (using real lat/lng for Street View fallback)
-          photoUrl = getPlacePhoto(nameStr, photoUrl, { lat: p.location?.lat() || 0, lng: p.location?.lng() || 0 });
-          const types: string[] = p.types || [];
-
-          if (
-            nameLower.includes('car') || 
-            nameLower.includes('auto') || 
-            nameLower.includes('oficina') || 
-            nameLower.includes('veículo') || 
-            nameLower.includes('veiculo') || 
-            nameLower.includes('mecânica') || 
-            nameLower.includes('mecanica') || 
-            nameLower.includes('estética automotiva') || 
-            nameLower.includes('estetica automotiva') || 
-            nameLower.includes('lava rápido') || 
-            nameLower.includes('lava rapido') || 
-            nameLower.includes('concessionária') || 
-            nameLower.includes('concessionaria') || 
-            types.includes('car_repair') || 
-            types.includes('car_dealer') || 
-            types.includes('car_wash')
-          ) {
-            placeCategory = 'Automotivo';
-          } else if (normalizedQuery.includes('restaurante') || nameLower.includes('restaurante') || types.includes('restaurant') || types.includes('food')) {
-            placeCategory = 'Restaurante';
-          } else if (normalizedQuery.includes('padaria') || nameLower.includes('padaria') || types.includes('bakery')) {
-            placeCategory = 'Padaria';
-          } else if (normalizedQuery.includes('café') || normalizedQuery.includes('cafe') || normalizedQuery.includes('cafeteria') || nameLower.includes('café') || nameLower.includes('cafe') || types.includes('cafe')) {
-            placeCategory = 'Cafeteria';
-          } else if (normalizedQuery.includes('supermercado') || normalizedQuery.includes('mercado') || types.includes('supermarket') || types.includes('grocery_store')) {
-            placeCategory = 'Supermercado';
-          } else if (normalizedQuery.includes('farmácia') || normalizedQuery.includes('farmacia') || types.includes('pharmacy') || types.includes('drugstore')) {
-            placeCategory = 'Farmácia';
-          } else if (normalizedQuery.includes('posto') || nameLower.includes('posto') || types.includes('gas_station')) {
-            placeCategory = 'Posto de Gasolina';
-          } else if (normalizedQuery.includes('shopping') || types.includes('shopping_mall')) {
-            placeCategory = 'Shopping';
-          } else if (normalizedQuery.includes('bar') || nameLower.includes('bar') || types.includes('bar')) {
-            placeCategory = 'Bar';
-          } else if (normalizedQuery.includes('boate') || normalizedQuery.includes('balada') || nameLower.includes('boate') || types.includes('night_club')) {
-            placeCategory = 'Boate';
-          } else {
-            placeCategory = 'Outros';
-          }
-
-          const extractedHours = (p.regularOpeningHours?.weekdayDescriptions && p.regularOpeningHours.weekdayDescriptions.length > 0)
-            ? p.regularOpeningHours.weekdayDescriptions
-            : (p.currentOpeningHours?.weekdayDescriptions && p.currentOpeningHours.weekdayDescriptions.length > 0)
-              ? p.currentOpeningHours.weekdayDescriptions
-              : getDefaultOpeningHoursForCategory(placeCategory, p.displayName);
-
-          const stableId = p.id || `place_${p.location?.lat() || idx}_${p.location?.lng() || idx}`;
-
-          return {
-            id: stableId,
-            name: String(nameStr) || 'Local sem nome',
-            address: p.formattedAddress || '',
-            lat: p.location?.lat() || 0,
-            lng: p.location?.lng() || 0,
-            category: placeCategory,
-            rating: p.rating,
-            userRatingsTotal: p.userRatingCount,
-            phoneNumber: p.internationalPhoneNumber,
-            website: p.websiteURI,
-            priceLevel: priceEst,
-            peakHours: 'Pico das 23h00 às 04h00',
-            photoUrl,
-            placeId: p.id,
-            openingHours: extractedHours,
-            googleMapsUri: p.googleMapsURI || (p.id ? `https://www.google.com/maps/place/?q=place_id:${p.id}` : undefined),
-            description: p.editorialSummary ? (typeof p.editorialSummary === 'string' ? p.editorialSummary : p.editorialSummary.text) : undefined,
+            internalUsageAttributionIds: ['gmp_mcp_codeassist_v1_aistudio'],
           };
-        });
 
-        onSearchResultsUpdate(pins);
+          const { places } = await placesLib.Place.searchByText(searchRequest);
+          if (cancelled) return;
 
-        // Afastar e enquadrar o zoom no mapa perfeitamente conforme o raio de pesquisa escolhido
-        setIsFollowingUser(false);
+          if (places && places.length > 0) {
+            const locatedPlaces = places.filter((p: any) => Boolean(p.location));
+            pins = locatedPlaces.map(mapPlaceToPin);
+          }
+        } else {
+          // Multi-sector spatial search across center + 4 quadrants (NE, NW, SW, SE)
+          // to prevent Places API prominence bias from clustering all results in one corner
+          const quadrantCenters = buildQuadrantSearchCenters(centerCoords, radius);
+          const sectorRadius = Math.max(400, Math.round(radius * 0.65));
+
+          const sectorRequests = [
+            { center: centerCoords, rad: radius, count: 14 },
+            ...quadrantCenters.map((qCenter) => ({ center: qCenter, rad: sectorRadius, count: 10 })),
+          ];
+
+          const settled = await Promise.allSettled(
+            sectorRequests.map(({ center, rad, count }) =>
+              placesLib.Place.searchByText({
+                textQuery: queryText,
+                fields,
+                locationBias: { center, radius: rad },
+                language: 'pt-BR',
+                region: 'br',
+                maxResultCount: count,
+                internalUsageAttributionIds: ['gmp_mcp_codeassist_v1_aistudio'],
+              } as any)
+            )
+          );
+
+          if (cancelled) return;
+
+          const combinedRawPlaces: any[] = [];
+          for (const res of settled) {
+            if (res.status === 'fulfilled' && res.value?.places) {
+              combinedRawPlaces.push(...res.value.places);
+            }
+          }
+
+          if (combinedRawPlaces.length > 0) {
+            const locatedPlaces = combinedRawPlaces.filter((p: any) => Boolean(p.location));
+            const withinRadius = locatedPlaces.filter((p: any) => {
+              const dist = getDistance(centerCoords, { lat: p.location.lat(), lng: p.location.lng() });
+              if (dist > maxRadiusLimit) return false;
+
+              const nameLower = String(p.displayName || '').toLowerCase();
+              if (isGenericCategoryQuery) {
+                if (normalizedQuery === 'supermercado' || normalizedQuery === 'mercado') {
+                  if (nameLower.includes('posto') || nameLower.includes('gasolina') || nameLower.includes('bar') || nameLower.includes('boteco') || nameLower.includes('pub')) {
+                    return false;
+                  }
+                }
+                if (normalizedQuery === 'posto' || normalizedQuery === 'gasolina') {
+                  if (nameLower.includes('supermercado') || nameLower.includes('mercado') || nameLower.includes('bar') || nameLower.includes('restaurante')) {
+                    return false;
+                  }
+                }
+                if (normalizedQuery === 'bar') {
+                  if (nameLower.includes('supermercado') || nameLower.includes('mercado') || nameLower.includes('posto') || nameLower.includes('gasolina')) {
+                    return false;
+                  }
+                }
+              }
+              return true;
+            });
+
+            const finalPlaces =
+              withinRadius.length > 0 || isGenericCategoryQuery
+                ? withinRadius
+                : locatedPlaces;
+
+            const mappedPins = finalPlaces.map(mapPlaceToPin);
+            // Select uniformly across 8 angular sectors (360° coverage around current coordinate)
+            pins = selectSpatiallyUniformPlaces(mappedPins, centerCoords, 20, 8);
+          }
+        }
+      } catch (err) {
+        console.error('Search by text error:', err);
+      }
+
+      if (cancelled) return;
+
+      // 2. Fallback via AutocompleteSuggestion (Places API New) if text search returned 0 results
+      if (pins.length === 0 && placesLib.AutocompleteSuggestion) {
+        try {
+          const { suggestions } = await placesLib.AutocompleteSuggestion.fetchAutocompleteSuggestions({
+            input: queryText,
+            language: 'pt-BR',
+            region: 'br',
+            internalUsageAttributionIds: ['gmp_mcp_codeassist_v1_aistudio'],
+          } as any);
+
+          if (cancelled) return;
+
+          if (suggestions && suggestions.length > 0) {
+            const topPredictions = suggestions.slice(0, 3).filter((s: any) => Boolean(s.placePrediction));
+            const fetchedPlaces = await Promise.all(
+              topPredictions.map(async (s: any) => {
+                try {
+                  const place = s.placePrediction.toPlace();
+                  await place.fetchFields({ fields });
+                  return place;
+                } catch {
+                  return null;
+                }
+              })
+            );
+            if (cancelled) return;
+            const validFetched = fetchedPlaces.filter((p: any) => p && p.location);
+            pins = validFetched.map(mapPlaceToPin);
+          }
+        } catch (err) {
+          console.warn('AutocompleteSuggestion fallback failed:', err);
+        }
+      }
+
+      if (cancelled) return;
+
+      // 3. Fallback via Geocoding API for exact street numbers, residential addresses, and CEPs
+      if (pins.length === 0) {
+        try {
+          const geocodingLib = await google.maps.importLibrary('geocoding') as google.maps.GeocodingLibrary;
+          const geocoder = new geocodingLib.Geocoder();
+          const { results } = await geocoder.geocode({ address: queryText, region: 'br' });
+          if (cancelled) return;
+
+          if (results && results.length > 0) {
+            pins = results.slice(0, 5).map((r, idx) => {
+              const lat = r.geometry.location.lat();
+              const lng = r.geometry.location.lng();
+              const formatted = r.formatted_address || trimmedQuery;
+              const shortTitle = formatted.split(',')[0]?.trim() || trimmedQuery;
+              return {
+                id: r.place_id || `geocode_${lat}_${lng}_${idx}`,
+                name: shortTitle,
+                address: formatted,
+                lat,
+                lng,
+                category: 'Outros' as PlaceCategory,
+                photoUrl: getPlacePhoto(shortTitle, undefined, { lat, lng }),
+                placeId: r.place_id,
+                googleMapsUri: r.place_id
+                  ? `https://www.google.com/maps/place/?q=place_id:${r.place_id}`
+                  : `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`,
+              };
+            });
+          }
+        } catch (err) {
+          console.warn('Geocoding fallback failed:', err);
+        }
+      }
+
+      if (cancelled) return;
+
+      onSearchResultsUpdate(pins);
+      setIsFollowingUser(false);
+
+      if (pins.length === 0) {
+        showToast?.(`Nenhum endereço ou local encontrado para "${trimmedQuery}"`);
+        return;
+      }
+
+      // Check if results are far from current map center or query was an address
+      const closestPinDist = pins.reduce((min, pin) => {
+        const d = getDistance(centerCoords, { lat: pin.lat, lng: pin.lng });
+        return d < min ? d : min;
+      }, Infinity);
+
+      const shouldFocusResults = isAddressQuery || closestPinDist > maxRadiusLimit;
+
+      if (shouldFocusResults) {
+        if (pins.length === 1) {
+          safePanTo({ lat: pins[0].lat, lng: pins[0].lng });
+          map.setZoom(17);
+          showToast?.(`Localizado: ${pins[0].address || pins[0].name}`);
+        } else {
+          try {
+            const bounds = new google.maps.LatLngBounds();
+            pins.slice(0, 8).forEach((pin) => bounds.extend({ lat: pin.lat, lng: pin.lng }));
+            map.fitBounds(bounds, { top: 130, right: 40, bottom: 90, left: 40 });
+            setTimeout(() => {
+              if (!cancelled && map) {
+                const z = map.getZoom();
+                if (z && z > 17) map.setZoom(17);
+              }
+            }, 150);
+          } catch {
+            safePanTo({ lat: pins[0].lat, lng: pins[0].lng });
+            map.setZoom(16);
+          }
+        }
+      } else {
         const targetZoom = getZoomForRadius(searchRadiusMeters || 1500);
         safePanTo(centerCoords);
         map.setZoom(targetZoom);
       }
-    } catch (e) {
-      console.error('Error in searchByText execution:', e);
+    };
+
+    runSearch().finally(() => {
+      if (!cancelled) {
+        isExecutingSearchRef.current = false;
+        setIsScanning(Boolean(radarConfig?.isActive));
+      }
+    });
+
+    return () => {
+      cancelled = true;
       isExecutingSearchRef.current = false;
-    }
-  }, [placesLib, searchQuery, searchRadiusMeters, map]);
+      setIsScanning(Boolean(radarConfig?.isActive));
+    };
+  }, [placesLib, searchQuery, searchRadiusMeters, searchSubmitTrigger, map]);
 
   // Filter saved places by category if a specific category is selected
-  const visibleSavedPlaces = selectedCategoryFilter === 'Todos' 
-    ? savedPlaces 
-    : savedPlaces.filter(p => p.category === selectedCategoryFilter);
+  const visibleSavedPlaces = useMemo(
+    () =>
+      selectedCategoryFilter === 'Todos'
+        ? savedPlaces
+        : savedPlaces.filter((p) => p.category === selectedCategoryFilter),
+    [savedPlaces, selectedCategoryFilter]
+  );
+
+  // Controlled marker dispersion (jittering controlada) to prevent overlapping/clustering at a single point
+  const dispersedSavedPositions = useMemo(
+    () =>
+      disperseMarkersWithControlledJitter(visibleSavedPlaces, {
+        minSeparationMeters: 42,
+        maxDisplacementMeters: 110,
+        coincidentThresholdMeters: 28,
+      }),
+    [visibleSavedPlaces]
+  );
+
+  const dispersedSearchPositions = useMemo(() => {
+    const r = searchRadiusMeters || 1500;
+    const minSeparationMeters = Math.max(45, Math.min(220, r * 0.055));
+    const maxDisplacementMeters = Math.max(85, Math.min(320, r * 0.14));
+    return disperseMarkersWithControlledJitter(searchResults, {
+      minSeparationMeters,
+      maxDisplacementMeters,
+      coincidentThresholdMeters: 35,
+    });
+  }, [searchResults, searchRadiusMeters]);
 
   // 1 km region bounding calculation around user location or default center
   const centerLat = userLocation?.lat ?? -23.5505;
@@ -1354,16 +1773,11 @@ function InnerMapController({
           }
         }}
       >
-        {/* Fallback route line when Directions API fails */}
-        {directionsResult && !directionsResult.routes[0]?.legs[0]?.steps[0]?.polyline && (
+        {/* Fallback direct route line when Routes API fails */}
+        {activeRoute?.isFallback && activeRoute.path.length > 1 && (
           <Polyline
-            path={directionsResult.routes[0].overview_path}
-            options={{
-              strokeColor: "#3b82f6",
-              strokeOpacity: 0.8,
-              strokeWeight: 6,
-              zIndex: 100
-            }}
+            path={activeRoute.path}
+            options={FALLBACK_POLYLINE_OPTIONS}
           />
         )}
 
@@ -1419,7 +1833,7 @@ function InnerMapController({
         {/* Saved Favorite Places Markers */}
         {visibleSavedPlaces.map((place, idx) => {
           const color = CATEGORY_COLORS[place.category] || '#f59e0b';
-          const pos = getOffsetForPlace(place.lat, place.lng, visibleSavedPlaces, idx);
+          const pos = dispersedSavedPositions[idx] || { lat: place.lat, lng: place.lng };
           return (
             <AdvancedMarker
               key={`saved-${place.id}`}
@@ -1448,7 +1862,7 @@ function InnerMapController({
           const isAlreadySaved = savedPlaces.some((s) => (s.placeId && pin.placeId && s.placeId === pin.placeId) || (Math.abs(s.lat - pin.lat) < 0.0001 && Math.abs(s.lng - pin.lng) < 0.0001));
           const pinCategory = pin.category || selectedCategoryFilter;
           const color = CATEGORY_COLORS[pinCategory as string] || '#2563eb';
-          const pos = getOffsetForPlace(pin.lat, pin.lng, searchResults, idx);
+          const pos = dispersedSearchPositions[idx] || { lat: pin.lat, lng: pin.lng };
           return (
             <AdvancedMarker
               key={`search-${pin.id}`}
@@ -1483,7 +1897,7 @@ function InnerMapController({
       )}
 
       {/* PRO-NAVIGATION HUD: Professional Google Maps Interface */}
-      {navigationTarget && directionsResult && (
+      {navigationTarget && activeRoute && (
         <div className="absolute top-0 left-0 right-0 z-[300] pointer-events-none flex flex-col items-center">
           {/* Main Direction Card */}
           <motion.div 
@@ -1495,15 +1909,15 @@ function InnerMapController({
               {/* Maneuver Icon Box */}
               <div className="w-16 h-16 bg-emerald-800/40 rounded-2xl flex items-center justify-center shrink-0 border border-white/10 shadow-inner">
                 {(() => {
-                  const step = directionsResult.routes[0]?.legs[0]?.steps[currentStepIndex];
+                  const step = activeRoute.steps[currentStepIndex];
                   const instr = (step?.instructions || '').toLowerCase();
                   const maneuver = (step?.maneuver || '').toLowerCase();
                   
                   if (maneuver.includes('right') || instr.includes('direita')) return <div className="flex flex-col items-center"><Navigation className="w-9 h-9 rotate-90 text-white" /><span className="text-[8px] font-black mt-1">DIREITA</span></div>;
                   if (maneuver.includes('left') || instr.includes('esquerda')) return <div className="flex flex-col items-center"><Navigation className="w-9 h-9 -rotate-90 text-white" /><span className="text-[8px] font-black mt-1">ESQUERDA</span></div>;
-                  if (maneuver.includes('u-turn') || instr.includes('retorno')) return <div className="flex flex-col items-center"><RotateCcw className="w-8 h-8 text-white" /><span className="text-[8px] font-black mt-1">RETORNO</span></div>;
-                  if (instr.includes('rotatória') || instr.includes('roundabout')) return <div className="flex flex-col items-center"><RotateCw className="w-8 h-8 text-white" /><span className="text-[8px] font-black mt-1">ROTATÓRIA</span></div>;
-                  if (instr.includes('reto') || instr.includes('straight')) return <div className="flex flex-col items-center"><Navigation className="w-8 h-8 text-white" /><span className="text-[8px] font-black mt-1">RETO</span></div>;
+                  if (maneuver.includes('uturn') || maneuver.includes('u-turn') || instr.includes('retorno')) return <div className="flex flex-col items-center"><RotateCcw className="w-8 h-8 text-white" /><span className="text-[8px] font-black mt-1">RETORNO</span></div>;
+                  if (maneuver.includes('roundabout') || instr.includes('rotatória') || instr.includes('roundabout')) return <div className="flex flex-col items-center"><RotateCw className="w-8 h-8 text-white" /><span className="text-[8px] font-black mt-1">ROTATÓRIA</span></div>;
+                  if (maneuver.includes('straight') || instr.includes('reto') || instr.includes('straight')) return <div className="flex flex-col items-center"><Navigation className="w-8 h-8 text-white" /><span className="text-[8px] font-black mt-1">RETO</span></div>;
                   
                   return <div className="flex flex-col items-center"><Navigation className="w-9 h-9 text-white" /><span className="text-[8px] font-black mt-1">SIGA</span></div>;
                 })()}
@@ -1513,14 +1927,14 @@ function InnerMapController({
                 <div className="flex items-center justify-between mb-0.5">
                   <div className="flex items-center gap-2">
                     <span className="text-emerald-100 text-[10px] font-black tracking-[0.2em] uppercase opacity-70">
-                      {currentStepIndex === directionsResult.routes[0].legs[0].steps.length - 1 ? 'Chegada' : 'Siga'}
+                      {currentStepIndex >= activeRoute.steps.length - 1 ? 'Chegada' : 'Siga'}
                     </span>
                     <span className="text-xl font-black tabular-nums">
                       {(() => {
-                        const step = directionsResult.routes[0]?.legs[0]?.steps[currentStepIndex];
+                        const step = activeRoute.steps[currentStepIndex];
                         if (!step || !userLocation) return '--';
-                        const dist = getDistance(userLocation, { lat: step.end_location.lat(), lng: step.end_location.lng() });
-                        return dist < 1000 ? `${Math.round(dist)} m` : `${(dist/1000).toFixed(1)} km`;
+                        const dist = getDistance(userLocation, { lat: step.endLat, lng: step.endLng });
+                        return dist < 1000 ? `${Math.round(dist)} m` : `${(dist / 1000).toFixed(1)} km`;
                       })()}
                     </span>
                   </div>
@@ -1545,8 +1959,8 @@ function InnerMapController({
                 </div>
 
                 <div className="text-[17px] font-bold leading-tight line-clamp-2 pr-2">
-                  {directionsResult?.routes[0]?.legs[0]?.steps[currentStepIndex]?.instructions 
-                    ? stripHtml(directionsResult.routes[0].legs[0].steps[currentStepIndex].instructions)
+                  {activeRoute.steps[currentStepIndex]?.instructions 
+                    ? stripHtml(activeRoute.steps[currentStepIndex].instructions)
                     : 'Siga na direção indicada'}
                 </div>
                 
@@ -1562,8 +1976,8 @@ function InnerMapController({
                   {/* Manually trigger recalculation if user feels off-track */}
                   <button 
                     onClick={() => {
-                      lastRoutedTargetRef.current = null;
-                      setIsRecalculating(true);
+                      lastRecalculateTimeRef.current = 0;
+                      setManualRecalcCount((c) => c + 1);
                       if (onLocateUser) onLocateUser();
                     }}
                     className="text-[9px] font-black text-emerald-100/60 flex items-center gap-1 hover:text-white transition-colors bg-black/10 px-2 py-0.5 rounded-full"
@@ -1585,7 +1999,7 @@ function InnerMapController({
                   className="bg-emerald-800/90 backdrop-blur-md overflow-hidden"
                 >
                   <div className="max-h-60 overflow-y-auto p-4 flex flex-col gap-3">
-                    {directionsResult.routes[0].legs[0].steps.map((step, idx) => (
+                    {activeRoute.steps.map((step, idx) => (
                       <div 
                         key={idx} 
                         className={`flex gap-3 items-start p-2 rounded-xl transition-colors ${idx === currentStepIndex ? 'bg-emerald-500/30 border border-white/20' : 'opacity-60'}`}
@@ -1598,7 +2012,7 @@ function InnerMapController({
                             {stripHtml(step.instructions)}
                           </div>
                           <div className="text-[10px] text-emerald-300 mt-0.5">
-                            {step.distance?.text} • {step.duration?.text}
+                            {step.distanceText} {step.durationText ? `• ${step.durationText}` : ''}
                           </div>
                         </div>
                       </div>
@@ -1613,7 +2027,7 @@ function InnerMapController({
               <motion.div 
                 className="h-full bg-white shadow-[0_0_8px_rgba(255,255,255,0.5)]"
                 initial={{ width: '0%' }}
-                animate={{ width: `${((currentStepIndex + 1) / directionsResult.routes[0].legs[0].steps.length) * 100}%` }}
+                animate={{ width: `${((currentStepIndex + 1) / Math.max(1, activeRoute.steps.length)) * 100}%` }}
               />
             </div>
           </motion.div>
@@ -1622,12 +2036,12 @@ function InnerMapController({
           <div className="mt-2 bg-slate-900/80 backdrop-blur-xl border border-white/10 px-6 py-2 rounded-full shadow-2xl flex items-center gap-8 text-white pointer-events-auto">
             <div className="flex flex-col items-center">
               <span className="text-[10px] text-slate-400 font-bold uppercase">Distância</span>
-              <span className="text-base font-black">{directionsResult.routes[0].legs[0].distance?.text || '--'}</span>
+              <span className="text-base font-black">{activeRoute.distanceText || '--'}</span>
             </div>
             <div className="w-px h-8 bg-white/10" />
             <div className="flex flex-col items-center">
               <span className="text-[10px] text-slate-400 font-bold uppercase text-emerald-400">Tempo</span>
-              <span className="text-base font-black text-emerald-400">{directionsResult.routes[0].legs[0].duration?.text || '--'}</span>
+              <span className="text-base font-black text-emerald-400">{activeRoute.durationText || '--'}</span>
             </div>
             <div className="w-px h-8 bg-white/10" />
             <div className="flex flex-col items-center">
@@ -1635,8 +2049,7 @@ function InnerMapController({
               <span className="text-base font-black">
                 {(() => {
                   const now = new Date();
-                  const durationSec = directionsResult.routes[0].legs[0].duration?.value || 0;
-                  const arrival = new Date(now.getTime() + durationSec * 1000);
+                  const arrival = new Date(now.getTime() + activeRoute.durationSeconds * 1000);
                   return arrival.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
                 })()}
               </span>
@@ -1710,16 +2123,19 @@ function InnerMapController({
               const nextVal = !isFollowingUser;
               setIsFollowingUser(nextVal);
               if (map) {
+                markProgrammaticCamera(400);
                 if (nextVal) {
-                  map.setTilt(45);
                   if (userLocation) {
                     const heading = mapHeading ?? userLocation?.heading ?? 0;
                     if (typeof (map as any).moveCamera === 'function') {
                       (map as any).moveCamera({ center: { lat: userLocation.lat, lng: userLocation.lng }, heading, tilt: 45 });
                     } else {
                       map.setCenter({ lat: userLocation.lat, lng: userLocation.lng });
+                      map.setTilt(45);
                       map.setHeading(heading);
                     }
+                  } else {
+                    map.setTilt(45);
                   }
                 } else {
                   map.setTilt(0);
@@ -1807,6 +2223,8 @@ export function MapComponent(props: MapComponentProps & {
     <APIProvider 
       apiKey={activeApiKey} 
       version="weekly"
+      language="pt-BR"
+      region="BR"
       onError={(err) => {
         console.error('Google Maps API Error:', err);
       }}

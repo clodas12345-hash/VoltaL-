@@ -3,7 +3,7 @@ import {
   X, HelpCircle, ListFilter, Plus, Trash2, Settings as SettingsIcon, 
   Download, Upload, AlertTriangle, Share2, Image as ImageIcon, CheckCircle2,
   ShieldCheck, Bell, Camera as CameraIcon, Navigation as NavIcon,
-  Users, Wifi, Mic, Music
+  Users, Wifi, Mic, Music, BarChart3
 } from 'lucide-react';
 import { PlaceCategory } from '../types';
 import { getPhotoCacheStats, clearPhotoCache } from '../utils/photoCache';
@@ -11,6 +11,7 @@ import { ICON_BASE64 } from '../iconBase64';
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { Camera } from '@capacitor/camera';
 import { requestNotificationPermission, sendAppNotification } from '../utils/notifications';
+import { SavedPlacesDashboard } from './SavedPlacesDashboard';
 
 interface SettingsModalProps {
   onClose: () => void;
@@ -31,7 +32,7 @@ export function SettingsModal({
   radarConfig,
   setRadarConfig
 }: SettingsModalProps) {
-  const [activeTab, setActiveTab] = useState<'categories' | 'backup' | 'permissions' | 'help'>('categories');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'categories' | 'backup' | 'permissions' | 'help'>('dashboard');
   const [newCat, setNewCat] = useState('');
   const [importStatus, setImportStatus] = useState<{ type: 'success' | 'error', message: string } | null>(null);
   const [cacheStats, setCacheStats] = useState<{ count: number; estimatedSizeKb: number }>({ count: 0, estimatedSizeKb: 0 });
@@ -436,6 +437,12 @@ export function SettingsModal({
 
         <div className="flex bg-slate-50 border-b border-slate-100 p-2 gap-1.5 shrink-0 overflow-x-auto">
           <button 
+            onClick={() => setActiveTab('dashboard')}
+            className={`flex-1 py-2 px-2.5 rounded-xl text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${activeTab === 'dashboard' ? 'bg-white shadow-sm text-blue-700 border border-slate-200/60' : 'text-slate-500 hover:bg-slate-100'}`}
+          >
+            <BarChart3 className="w-4 h-4" /> Estatísticas
+          </button>
+          <button 
             onClick={() => setActiveTab('categories')}
             className={`flex-1 py-2 px-2.5 rounded-xl text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${activeTab === 'categories' ? 'bg-white shadow-sm text-blue-700 border border-slate-200/60' : 'text-slate-500 hover:bg-slate-100'}`}
           >
@@ -462,6 +469,14 @@ export function SettingsModal({
         </div>
 
         <div className="overflow-y-auto p-4 flex-1 bg-white">
+          {activeTab === 'dashboard' && (
+            <SavedPlacesDashboard
+              savedPlaces={savedPlaces}
+              setSavedPlaces={setSavedPlaces}
+              categories={categories}
+            />
+          )}
+
           {activeTab === 'categories' && (
             <div className="space-y-4">
               <div>

@@ -193,6 +193,11 @@ export function SavedPlacesSidebar({
                             <span className={`w-1.5 h-1.5 rounded-full ${opStatus.isOpen ? 'bg-emerald-500' : 'bg-rose-500'}`} />
                             {opStatus.statusText}
                           </span>
+                          {place.visited && (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-full border bg-emerald-100 text-emerald-900 border-emerald-300">
+                              ✓ Visitado
+                            </span>
+                          )}
                         </div>
                         <h3 className="font-bold text-slate-900 text-base group-hover:text-blue-600 transition-colors">
                           {place.name}
