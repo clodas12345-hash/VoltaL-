@@ -360,12 +360,15 @@ export default function App() {
     );
 
     if (isNotInitialScreen) {
+      if (selectedPlaceToView) {
+        setSelectedPlaceToView(null);
+        return;
+      }
       // Volta para a tela inicial fechando todas as telas secundárias, modais e modos de navegação
       setIsSettingsOpen(false);
       setIsSavedSidebarOpen(false);
       setIsRadarModalOpen(false);
       setIsProximityModalOpen(false);
-      setSelectedPlaceToView(null);
       setInAppBrowserUrl(null);
       setActiveRadarAlert(null);
       setPendingPin(null);
@@ -1252,11 +1255,18 @@ export default function App() {
         savedPlaces={savedPlaces}
         searchQuery={searchQuery}
         userLocation={userLocation}
-        mapHeading={compassHeading ?? userLocation?.heading ?? 0}
+        mapHeading={
+          navigationTarget
+            ? (userLocation?.heading ?? compassHeading ?? 0)
+            : (compassHeading ?? userLocation?.heading ?? 0)
+        }
         isTrackingLocation={isTrackingLocation}
         resetNorthTrigger={resetNorthTrigger}
         navigationTarget={navigationTarget}
-        onStopNavigation={() => setNavigationTarget(null)}
+        onStopNavigation={() => {
+          setNavigationTarget(null);
+          setIsSimulatingDrive(false);
+        }}
         selectedCategoryFilter={selectedCategoryFilter}
         onZoomChange={setCurrentMapZoom}
         onSelectPlaceToView={(place) => {
@@ -1343,9 +1353,15 @@ export default function App() {
       {/* Saved Places Sidebar */}
       <SavedPlacesSidebar
         isOpen={isSavedSidebarOpen}
-        onClose={() => setIsSavedSidebarOpen(false)}
+        onClose={() => {
+          setIsSavedSidebarOpen(false);
+          if (!searchAnchor && !selectedPlaceToView) {
+            setTracking(true);
+          }
+        }}
         savedPlaces={savedPlaces}
         onSelectPlace={(place) => {
+          setTracking(false);
           setSelectedPlaceToView(place);
           setFocusLocationTrigger({
             lat: place.lat,
@@ -1355,6 +1371,7 @@ export default function App() {
           });
         }}
         onEditPlace={(place) => {
+          setTracking(false);
           setSelectedPlaceToView(place);
         }}
         onDeletePlace={handleDeletePlace}
@@ -1381,6 +1398,9 @@ export default function App() {
           place={selectedPlaceToView}
           onClose={() => {
             setSelectedPlaceToView(null);
+            if (!isSavedSidebarOpen && searchResults.length > 0) {
+              setIsProximityModalOpen(true);
+            }
             if (searchQuery) {
               const center = searchAnchor || userLocation || { lat: -23.5505, lng: -46.6333 };
               setFocusLocationTrigger({
@@ -1390,13 +1410,15 @@ export default function App() {
                 timestamp: Date.now()
               });
               if (!searchAnchor) setTracking(true);
-            } else if (!searchAnchor && userLocation) {
+            } else if (!searchAnchor) {
               setTracking(true);
-              setFocusLocationTrigger({
-                lat: userLocation.lat,
-                lng: userLocation.lng,
-                timestamp: Date.now()
-              });
+              if (userLocation) {
+                setFocusLocationTrigger({
+                  lat: userLocation.lat,
+                  lng: userLocation.lng,
+                  timestamp: Date.now()
+                });
+              }
             }
           }}
           onSave={handleSavePlace}
@@ -1410,25 +1432,33 @@ export default function App() {
             }
           }}
           onNavigate={() => {
+            const destLat = Number(selectedPlaceToView.lat);
+            const destLng = Number(selectedPlaceToView.lng);
+            if (!Number.isFinite(destLat) || !Number.isFinite(destLng)) {
+              showToast('Coordenadas inválidas para este local.');
+              return;
+            }
             sendAppNotification('Navegação Iniciada 🧭', {
-              body: `Navegando em tempo real até "${selectedPlaceToView.name}"`
+              body: `Navegando em tempo real até "${selectedPlaceToView.name || 'Destino'}"`
             }).catch(console.error);
             setIsSimulatingDrive(false);
-            setNavigationTarget({ lat: selectedPlaceToView.lat, lng: selectedPlaceToView.lng });
+            setIsPinningMode(false);
+            setPendingPin(null);
+            setSearchAnchor(null);
+            setNavigationTarget({ lat: destLat, lng: destLng });
             setSelectedPlaceToView(null);
             setIsSavedSidebarOpen(false);
             setIsProximityModalOpen(false);
             setTracking(true);
             if (!userLocation) {
               handleLocateUser(false, false);
+              setFocusLocationTrigger({
+                lat: destLat,
+                lng: destLng,
+                zoom: 18,
+                timestamp: Date.now()
+              });
             }
-
-            setFocusLocationTrigger({
-              lat: userLocation ? userLocation.lat : selectedPlaceToView.lat,
-              lng: userLocation ? userLocation.lng : selectedPlaceToView.lng,
-              zoom: 18,
-              timestamp: Date.now()
-            });
             showToast('Navegação em tempo real iniciada');
           }}
           onOpenWebsite={setInAppBrowserUrl}
@@ -1524,6 +1554,7 @@ export default function App() {
         onRadiusChange={handleSearchRadiusChange}
         searchQuery={searchQuery}
         onSelectPlace={(place) => {
+          setTracking(false);
           setSelectedPlaceToView(place);
           setFocusLocationTrigger({
             lat: place.lat,
@@ -1533,19 +1564,33 @@ export default function App() {
           });
         }}
         onNavigate={(place) => {
+          const destLat = Number(place.lat);
+          const destLng = Number(place.lng);
+          if (!Number.isFinite(destLat) || !Number.isFinite(destLng)) {
+            showToast('Coordenadas inválidas para este local.');
+            return;
+          }
           sendAppNotification('Navegação Iniciada 🧭', {
-            body: `Navegando em tempo real até "${place.name}"`
+            body: `Navegando em tempo real até "${place.name || 'Destino'}"`
           }).catch(console.error);
-          setNavigationTarget({ lat: place.lat, lng: place.lng });
+          setIsSimulatingDrive(false);
+          setIsPinningMode(false);
+          setPendingPin(null);
+          setSearchAnchor(null);
+          setNavigationTarget({ lat: destLat, lng: destLng });
           setSelectedPlaceToView(null);
+          setIsProximityModalOpen(false);
           setTracking(true);
-          setFocusLocationTrigger({
-            lat: userLocation ? userLocation.lat : place.lat,
-            lng: userLocation ? userLocation.lng : place.lng,
-            zoom: 18,
-            timestamp: Date.now()
-          });
-          showToast('Navegador ativado com rotação dinâmica');
+          if (!userLocation) {
+            handleLocateUser(false, false);
+            setFocusLocationTrigger({
+              lat: destLat,
+              lng: destLng,
+              zoom: 18,
+              timestamp: Date.now()
+            });
+          }
+          showToast('Navegação em tempo real iniciada');
         }}
         onOpenRadar={() => setIsRadarModalOpen(true)}
       />
@@ -1563,6 +1608,7 @@ export default function App() {
           }))}
           onSelectPlace={(place) => {
             setIsRadarModalOpen(false);
+            setTracking(false);
             setSelectedPlaceToView(place);
             setFocusLocationTrigger({
               lat: place.lat,
@@ -1572,19 +1618,32 @@ export default function App() {
             });
           }}
           onNavigate={(place) => {
+            const destLat = Number(place.lat);
+            const destLng = Number(place.lng);
+            if (!Number.isFinite(destLat) || !Number.isFinite(destLng)) {
+              showToast('Coordenadas inválidas para este local.');
+              return;
+            }
             setIsRadarModalOpen(false);
             sendAppNotification('Navegação Iniciada 🧭', {
-              body: `Navegando em tempo real até "${place.name}"`
+              body: `Navegando em tempo real até "${place.name || 'Destino'}"`
             }).catch(console.error);
-            setNavigationTarget({ lat: place.lat, lng: place.lng });
+            setIsSimulatingDrive(false);
+            setIsPinningMode(false);
+            setPendingPin(null);
+            setSearchAnchor(null);
+            setNavigationTarget({ lat: destLat, lng: destLng });
             setSelectedPlaceToView(null);
             setTracking(true);
-            setFocusLocationTrigger({
-              lat: userLocation ? userLocation.lat : place.lat,
-              lng: userLocation ? userLocation.lng : place.lng,
-              zoom: 18,
-              timestamp: Date.now(),
-            });
+            if (!userLocation) {
+              handleLocateUser(false, false);
+              setFocusLocationTrigger({
+                lat: destLat,
+                lng: destLng,
+                zoom: 18,
+                timestamp: Date.now(),
+              });
+            }
             showToast(`Navegando até ${place.name}`);
           }}
         />
@@ -1601,6 +1660,7 @@ export default function App() {
           onClose={() => setActiveRadarAlert(null)}
           onViewDetails={(place) => {
             setActiveRadarAlert(null);
+            setTracking(false);
             setSelectedPlaceToView(place);
             setFocusLocationTrigger({
               lat: place.lat,
@@ -1610,19 +1670,32 @@ export default function App() {
             });
           }}
           onNavigate={(place) => {
+            const destLat = Number(place.lat);
+            const destLng = Number(place.lng);
+            if (!Number.isFinite(destLat) || !Number.isFinite(destLng)) {
+              showToast('Coordenadas inválidas para este local.');
+              return;
+            }
             setActiveRadarAlert(null);
             sendAppNotification('Navegação Iniciada 🧭', {
-              body: `Navegando em tempo real até "${place.name}"`
+              body: `Navegando em tempo real até "${place.name || 'Destino'}"`
             }).catch(console.error);
-            setNavigationTarget({ lat: place.lat, lng: place.lng });
+            setIsSimulatingDrive(false);
+            setIsPinningMode(false);
+            setPendingPin(null);
+            setSearchAnchor(null);
+            setNavigationTarget({ lat: destLat, lng: destLng });
             setSelectedPlaceToView(null);
             setTracking(true);
-            setFocusLocationTrigger({
-              lat: userLocation ? userLocation.lat : place.lat,
-              lng: userLocation ? userLocation.lng : place.lng,
-              zoom: 18,
-              timestamp: Date.now(),
-            });
+            if (!userLocation) {
+              handleLocateUser(false, false);
+              setFocusLocationTrigger({
+                lat: destLat,
+                lng: destLng,
+                zoom: 18,
+                timestamp: Date.now(),
+              });
+            }
             showToast(`Navegando até ${place.name}`);
           }}
         />

@@ -156,7 +156,7 @@ export function SavedPlacesSidebar({
               return (
                 <div
                   key={place.id}
-                  onClick={() => { onSelectPlace(place); onClose(); }}
+                  onClick={() => { onSelectPlace(place); }}
                   className="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-sm hover:shadow-md transition-all flex flex-col gap-3 group cursor-pointer"
                 >
                   <div className="flex items-start justify-between gap-3">

@@ -363,29 +363,39 @@ export function PlaceDetailModal({
           </div>
           
           <button
-            onClick={onClose}
-            className="absolute top-3 right-3 bg-black/50 hover:bg-black/70 text-white p-2 rounded-full backdrop-blur-md transition-colors z-20"
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onClose();
+            }}
+            className="absolute top-3 right-3 bg-black/50 hover:bg-black/70 text-white p-2 rounded-full backdrop-blur-md transition-colors z-20 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
 
-          <div className="absolute bottom-3 left-4 right-4 text-white pointer-events-none z-10 flex items-end justify-between">
-            <div>
-              <h2 className="text-xl font-bold drop-shadow-sm truncate pr-2">{name}</h2>
+          <div className="absolute bottom-3 left-4 right-4 text-white pointer-events-none z-20 flex items-end justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <h2 className="text-xl font-bold drop-shadow-sm truncate">{name}</h2>
               {distanceText && (
                 <div className="flex items-center gap-1 text-xs text-blue-200 mt-0.5">
-                  <Navigation className="w-3.5 h-3.5" />
-                  <span>Aprox. {distanceText} de você</span>
+                  <Navigation className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Aprox. {distanceText} de você</span>
                 </div>
               )}
             </div>
             {onNavigate && (
               <button
-                onClick={(e) => { e.stopPropagation(); onNavigate(); }}
-                className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-full font-bold shadow-lg transition-colors flex items-center gap-2 text-sm pointer-events-auto"
+                type="button"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onNavigate();
+                }}
+                className="bg-blue-600 hover:bg-blue-700 active:scale-95 text-white px-4 py-2 rounded-full font-bold shadow-lg transition-all flex items-center gap-2 text-sm pointer-events-auto shrink-0 whitespace-nowrap cursor-pointer"
               >
-                <Navigation className="w-4 h-4" />
-                Ir agora
+                <Navigation className="w-4 h-4 shrink-0" />
+                <span>Ir agora</span>
               </button>
             )}
           </div>
@@ -656,8 +666,12 @@ export function PlaceDetailModal({
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  onClick={(e) => { e.stopPropagation(); onNavigate && onNavigate(); }}
-                  className="bg-white hover:bg-blue-100 text-blue-700 border border-blue-200 py-3 rounded-xl font-bold text-xs transition-all flex flex-col items-center justify-center gap-1.5 shadow-sm active:scale-95"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onNavigate?.();
+                  }}
+                  className="bg-white hover:bg-blue-100 text-blue-700 border border-blue-200 py-3 rounded-xl font-bold text-xs transition-all flex flex-col items-center justify-center gap-1.5 shadow-sm active:scale-95 cursor-pointer"
                 >
                   <Compass className="w-4 h-4" />
                   <span>No VoltaLá</span>

@@ -109,6 +109,21 @@ const FALLBACK_POLYLINE_OPTIONS: google.maps.PolylineOptions = {
   zIndex: 100,
 };
 
+const supportsWebGL = (): boolean => {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return false;
+  try {
+    const canvas = document.createElement('canvas');
+    return Boolean(
+      window.WebGLRenderingContext &&
+        (canvas.getContext('webgl2') ||
+          canvas.getContext('webgl') ||
+          canvas.getContext('experimental-webgl'))
+    );
+  } catch {
+    return false;
+  }
+};
+
 const getManeuverIcon = (maneuver?: string, instructions?: string) => {
   const text = ((maneuver || '') + ' ' + (instructions || '')).toLowerCase();
   if (text.includes('left') || text.includes('esquerda')) {
@@ -451,41 +466,78 @@ function InnerMapController({
   }, [radarConfig?.isActive, isTrackingLocation, searchAnchor?.lat, searchAnchor?.lng]);
 
   // Reset to following mode when navigation starts or stops
+  const wasNavigatingRef = useRef(false);
   useEffect(() => {
     if (navigationTarget) {
+      wasNavigatingRef.current = true;
       setIsFollowingUser(true);
-    } else if (!searchAnchor && isTrackingLocation) {
-      setIsFollowingUser(true);
-      if (map) {
+    } else {
+      if (wasNavigatingRef.current && map) {
+        markProgrammaticCamera(400);
+        try {
+          if (typeof (map as any).moveCamera === 'function') {
+            (map as any).moveCamera({ heading: 0, tilt: 0 });
+          } else {
+            if (typeof map.setHeading === 'function') map.setHeading(0);
+            if (typeof map.setTilt === 'function') map.setTilt(0);
+          }
+          currentMapHeadingRef.current = 0;
+          setCurrentMapHeading(0);
+        } catch {}
+      }
+      wasNavigatingRef.current = false;
+      if (!searchAnchor && isTrackingLocation && map) {
+        setIsFollowingUser(true);
         markProgrammaticCamera(350);
         if (typeof map.setTilt === 'function') map.setTilt(0);
       }
     }
-  }, [navigationTarget]);
+  }, [navigationTarget, map]);
 
   const handleRecenter = () => {
     setIsFollowingUser(true);
     if (onRecenter) onRecenter();
     if (!map) return;
 
-    const targetTilt = navigationTarget ? 45 : 0;
+    const targetTilt = 0;
+    const navH = navigationTarget
+      ? (userLocation && Number.isFinite(userLocation.heading as number)
+          ? (((userLocation.heading as number) % 360) + 360) % 360
+          : userLocation
+            ? getRouteAheadBearing(userLocation, activeRouteRef.current?.path, navigationTarget)
+            : (mapHeading ?? 0))
+      : (userLocation?.heading ?? 0);
 
     // Center immediately in the exact middle of the viewport
     const currentPos = userLocation || (navigationTarget ? { lat: navigationTarget.lat, lng: navigationTarget.lng } : null);
-    if (currentPos) {
-      markProgrammaticCamera(400);
-      map.setCenter({ lat: currentPos.lat, lng: currentPos.lng });
-    }
-    if (userLocation && navigationTarget) {
-      const dist = getDistance(userLocation, navigationTarget);
-      map.setZoom(getNavigationZoomByDistance(dist));
-    } else {
-      map.setZoom(17);
-    }
-    if (userLocation?.heading) {
-      map.setHeading(userLocation.heading);
-    }
-    map.setTilt(targetTilt);
+    try {
+      if (currentPos && Number.isFinite(currentPos.lat) && Number.isFinite(currentPos.lng)) {
+        markProgrammaticCamera(400);
+        if (navigationTarget && typeof (map as any).moveCamera === 'function') {
+          const dist = getDistance(currentPos, navigationTarget);
+          (map as any).moveCamera({
+            center: { lat: currentPos.lat, lng: currentPos.lng },
+            zoom: getNavigationZoomByDistance(dist),
+            heading: navH,
+            tilt: targetTilt,
+          });
+          currentMapHeadingRef.current = Math.round(navH);
+          setCurrentMapHeading(Math.round(navH));
+        } else {
+          map.setCenter({ lat: currentPos.lat, lng: currentPos.lng });
+          if (userLocation && navigationTarget) {
+            const dist = getDistance(userLocation, navigationTarget);
+            map.setZoom(getNavigationZoomByDistance(dist));
+          } else {
+            map.setZoom(17);
+          }
+          if (Number.isFinite(navH) && typeof map.setHeading === 'function') {
+            map.setHeading(navH);
+          }
+          if (typeof map.setTilt === 'function') map.setTilt(targetTilt);
+        }
+      }
+    } catch {}
 
     // Query live real-time GPS position from device hardware to ensure exact real coordinates
     if ('geolocation' in navigator) {
@@ -493,19 +545,22 @@ function InnerMapController({
         (pos) => {
           const realLat = pos.coords.latitude;
           const realLng = pos.coords.longitude;
+          if (!Number.isFinite(realLat) || !Number.isFinite(realLng)) return;
 
-          markProgrammaticCamera(400);
-          map.panTo({ lat: realLat, lng: realLng });
-          if (navigationTarget) {
-            const dist = getDistance({ lat: realLat, lng: realLng }, navigationTarget);
-            map.setZoom(getNavigationZoomByDistance(dist));
-          } else {
-            map.setZoom(17);
-          }
-          if (pos.coords.heading) {
-            map.setHeading(pos.coords.heading);
-          }
-          map.setTilt(targetTilt);
+          try {
+            markProgrammaticCamera(400);
+            map.panTo({ lat: realLat, lng: realLng });
+            if (navigationTarget) {
+              const dist = getDistance({ lat: realLat, lng: realLng }, navigationTarget);
+              map.setZoom(getNavigationZoomByDistance(dist));
+            } else {
+              map.setZoom(17);
+            }
+            if (pos.coords.heading && Number.isFinite(pos.coords.heading) && typeof map.setHeading === 'function') {
+              map.setHeading(pos.coords.heading);
+            }
+            if (typeof map.setTilt === 'function') map.setTilt(targetTilt);
+          } catch {}
         },
         (err) => console.warn('Could not query direct GPS in handleRecenter:', err),
         { enableHighAccuracy: true, timeout: 6000, maximumAge: 0 }
@@ -549,20 +604,92 @@ function InnerMapController({
   const lastRecalculateTimeRef = useRef<number>(0);
 
   const clearRoutePolylines = () => {
-    routePolylinesRef.current.forEach((p) => p.setMap(null));
+    routePolylinesRef.current.forEach((p) => {
+      try {
+        p.setMap(null);
+      } catch {}
+    });
     routePolylinesRef.current = [];
   };
 
-  // Helper function to strip HTML from directions
-  const stripHtml = (html: string) => {
-    const tmp = document.createElement('DIV');
-    tmp.innerHTML = html;
-    return tmp.textContent || tmp.innerText || '';
+  const toSafeText = (val: unknown, fallback = ''): string => {
+    if (typeof val === 'string') return val;
+    if (typeof val === 'number' && Number.isFinite(val)) return String(val);
+    if (val && typeof val === 'object' && 'text' in val && typeof (val as any).text === 'string') {
+      return (val as any).text;
+    }
+    return fallback;
+  };
+
+  const toSafeCoord = (pt: any): { lat: number; lng: number } | null => {
+    if (!pt) return null;
+    const lat = typeof pt.lat === 'function' ? pt.lat() : Number(pt.lat);
+    const lng = typeof pt.lng === 'function' ? pt.lng() : Number(pt.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+    return { lat, lng };
+  };
+
+  const toFiniteNumber = (val: unknown, fallback: number): number => {
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
+  };
+
+  // Helper function to strip HTML from directions safely
+  const stripHtml = (html: unknown): string => {
+    const str = toSafeText(html, '');
+    if (!str) return '';
+    try {
+      const tmp = document.createElement('DIV');
+      tmp.innerHTML = str;
+      return tmp.textContent || tmp.innerText || '';
+    } catch {
+      return str.replace(/<[^>]*>/g, '');
+    }
   };
 
   // Shortest angular difference (0..180)
   const shortestAngleDiff = (a: number, b: number) =>
     Math.abs(((a - b + 540) % 360) - 180);
+
+  // Compute compass bearing (0 = North, 90 = East, 180 = South, 270 = West)
+  function getBearing(p1: { lat: number; lng: number }, p2: { lat: number; lng: number }): number {
+    const φ1 = (p1.lat * Math.PI) / 180;
+    const φ2 = (p2.lat * Math.PI) / 180;
+    const Δλ = ((p2.lng - p1.lng) * Math.PI) / 180;
+    const y = Math.sin(Δλ) * Math.cos(φ2);
+    const x = Math.cos(φ1) * Math.sin(φ2) - Math.sin(φ1) * Math.cos(φ2) * Math.cos(Δλ);
+    const brng = (Math.atan2(y, x) * 180) / Math.PI;
+    return ((brng % 360) + 360) % 360;
+  }
+
+  // Compute forward travel bearing along active route path (~20m ahead) or toward destination
+  function getRouteAheadBearing(
+    user: { lat: number; lng: number },
+    path: Array<{ lat: number; lng: number }> | undefined,
+    dest: { lat: number; lng: number }
+  ): number {
+    if (path && path.length >= 2) {
+      let closestIdx = 0;
+      let minDist = Infinity;
+      for (let i = 0; i < path.length; i++) {
+        const d = getDistance(user, path[i]);
+        if (d < minDist) {
+          minDist = d;
+          closestIdx = i;
+        }
+      }
+      for (let i = closestIdx + 1; i < path.length; i++) {
+        if (getDistance(user, path[i]) >= 20) {
+          return getBearing(user, path[i]);
+        }
+      }
+      const lastPt = path[path.length - 1];
+      if (getDistance(user, lastPt) >= 3) {
+        return getBearing(user, lastPt);
+      }
+    }
+    return getBearing(user, dest);
+  }
 
   // Helper for coordinates distance
   function getDistance(p1: { lat: number; lng: number }, p2: { lat: number; lng: number }) {
@@ -662,11 +789,12 @@ function InnerMapController({
   const lastRoutedTargetRef = useRef<{ lat: number; lng: number } | null>(null);
   const lastManualRecalcCountRef = useRef<number>(0);
 
-  // Compute route via modern Routes API (Route.computeRoutes) with safe off-route recalculation
+  // Compute route via modern Routes API (Route.computeRoutes) with safe fallback & zero legacy APIs
   useEffect(() => {
-    if (!routesLib || !map) return;
+    if (!map) return;
 
-    if (!navigationTarget || !userLocation) {
+    const validDest = toSafeCoord(navigationTarget);
+    if (!validDest) {
       clearRoutePolylines();
       setActiveRoute(null);
       lastRoutedTargetRef.current = null;
@@ -675,40 +803,52 @@ function InnerMapController({
       return;
     }
 
+    const validUserLoc = toSafeCoord(userLocation);
+    const mapCenterObj = map.getCenter();
+    const mapCenterCoords = mapCenterObj ? toSafeCoord(mapCenterObj) : null;
+    const originCoords = validUserLoc || mapCenterCoords;
+
+    if (!originCoords) {
+      return;
+    }
+
     const manualTriggered = manualRecalcCount !== lastManualRecalcCountRef.current;
     lastManualRecalcCountRef.current = manualRecalcCount;
 
     const targetChanged =
       !lastRoutedTargetRef.current ||
-      lastRoutedTargetRef.current.lat !== navigationTarget.lat ||
-      lastRoutedTargetRef.current.lng !== navigationTarget.lng;
+      lastRoutedTargetRef.current.lat !== validDest.lat ||
+      lastRoutedTargetRef.current.lng !== validDest.lng;
 
     // Off-route detection with realistic mobile GPS threshold (45m)
     let isOffRoute = false;
     const currentRoute = activeRouteRef.current;
-    if (currentRoute && !currentRoute.isFallback && currentRoute.path.length > 1) {
-      const minSegmentDistance = getMinDistanceToRoutePath(userLocation, currentRoute.path);
+    if (validUserLoc && currentRoute && !currentRoute.isFallback && currentRoute.path.length > 1) {
+      const minSegmentDistance = getMinDistanceToRoutePath(validUserLoc, currentRoute.path);
       if (minSegmentDistance > 45) {
         isOffRoute = true;
       }
     }
 
-    if (!targetChanged && !isOffRoute && !manualTriggered && currentRoute) {
+    // Recompute if we previously drew a fallback using mapCenter and real GPS just arrived
+    const upgradedFromMissingGps = Boolean(validUserLoc && currentRoute?.isFallback && targetChanged === false && manualTriggered === false && (Date.now() - lastRecalculateTimeRef.current > 4000));
+
+    if (!targetChanged && !isOffRoute && !manualTriggered && !upgradedFromMissingGps && currentRoute) {
       return;
     }
 
     const now = Date.now();
-    if (isRoutingInProgressRef.current && now - lastRecalculateTimeRef.current < 8000) {
+    if (!targetChanged && isRoutingInProgressRef.current && now - lastRecalculateTimeRef.current < 8000) {
       return;
     }
-    if (!targetChanged && !manualTriggered && now - lastRecalculateTimeRef.current < 10000) {
+    if (!targetChanged && !manualTriggered && !upgradedFromMissingGps && now - lastRecalculateTimeRef.current < 10000) {
       return;
     }
 
     let cancelled = false;
     lastRecalculateTimeRef.current = now;
     isRoutingInProgressRef.current = true;
-    lastRoutedTargetRef.current = { lat: navigationTarget.lat, lng: navigationTarget.lng };
+    lastRoutedTargetRef.current = { lat: validDest.lat, lng: validDest.lng };
 
     if (isOffRoute || manualTriggered) {
       setIsRecalculating(true);
@@ -718,89 +858,140 @@ function InnerMapController({
       }
     }
 
-    const originCoords = { lat: userLocation.lat, lng: userLocation.lng };
-    const destCoords = { lat: navigationTarget.lat, lng: navigationTarget.lng };
-
     const computeModernRoute = async () => {
       try {
-        if (!routesLib.Route?.computeRoutes) {
-          throw new Error('Route.computeRoutes unavailable');
-        }
-
-        const { routes } = await routesLib.Route.computeRoutes({
-          origin: originCoords,
-          destination: destCoords,
-          travelMode: 'DRIVING',
-          language: 'pt-BR',
-          region: 'br',
-          fields: ['path', 'distanceMeters', 'durationMillis', 'localizedValues', 'viewport', 'legs'],
-          internalUsageAttributionIds: ['gmp_mcp_codeassist_v1_aistudio'],
-        });
+        const activeRoutesLib =
+          routesLib ||
+          ((await google.maps.importLibrary('routes')) as google.maps.RoutesLibrary);
 
         if (cancelled) return;
 
+        if (!activeRoutesLib?.Route?.computeRoutes) {
+          throw new Error('Route.computeRoutes unavailable');
+        }
+
+        let response: { routes?: google.maps.routes.Route[] } | null = null;
+        try {
+          response = await activeRoutesLib.Route.computeRoutes({
+            origin: originCoords,
+            destination: validDest,
+            travelMode: 'DRIVING',
+            language: 'pt-BR',
+            region: 'br',
+            fields: ['path', 'distanceMeters', 'durationMillis', 'localizedValues', 'legs'],
+            internalUsageAttributionIds: ['gmp_mcp_codeassist_v1_aistudio'],
+          });
+        } catch (primaryErr) {
+          console.warn('Primary Route.computeRoutes failed, retrying minimal fields:', primaryErr);
+          response = await activeRoutesLib.Route.computeRoutes({
+            origin: originCoords,
+            destination: validDest,
+            travelMode: 'DRIVING',
+            fields: ['path', 'distanceMeters', 'durationMillis', 'legs'],
+            internalUsageAttributionIds: ['gmp_mcp_codeassist_v1_aistudio'],
+          });
+        }
+
+        if (cancelled) return;
+
+        const routes = response?.routes;
         if (!routes || routes.length === 0) {
           throw new Error('No routes returned');
         }
 
         const route = routes[0];
-        clearRoutePolylines();
-
-        const newPolylines = route.createPolylines();
-        newPolylines.forEach((polyline) => {
-          polyline.setOptions({
-            strokeColor: '#1d4ed8',
-            strokeWeight: 9,
-            strokeOpacity: 0.9,
-            zIndex: 50,
-          });
-          polyline.setMap(map);
-        });
-        routePolylinesRef.current = newPolylines;
-
         const leg = route.legs?.[0];
         const rawPath: any[] = (route.path && route.path.length > 0 ? route.path : leg?.path) || [];
-        const path = rawPath.map((pt: any) => ({
-          lat: typeof pt.lat === 'function' ? pt.lat() : Number(pt.lat),
-          lng: typeof pt.lng === 'function' ? pt.lng() : Number(pt.lng),
-        }));
+        const path = rawPath
+          .map((pt: any) => toSafeCoord(pt))
+          .filter((pt): pt is { lat: number; lng: number } => pt !== null);
+
+        clearRoutePolylines();
+
+        let drawnPolylines: google.maps.Polyline[] = [];
+        try {
+          if (typeof route.createPolylines === 'function') {
+            drawnPolylines = route.createPolylines() || [];
+            drawnPolylines.forEach((polyline) => {
+              polyline.setOptions({
+                strokeColor: '#1d4ed8',
+                strokeWeight: 9,
+                strokeOpacity: 0.9,
+                zIndex: 50,
+              });
+              polyline.setMap(map);
+            });
+          }
+        } catch (polyErr) {
+          console.warn('route.createPolylines fallback to manual Polyline:', polyErr);
+          drawnPolylines = [];
+        }
+
+        if (drawnPolylines.length === 0 && path.length > 1) {
+          const PolylineCtor =
+            mapsLib?.Polyline ||
+            (typeof google !== 'undefined' ? google.maps?.Polyline : undefined);
+          if (PolylineCtor) {
+            const manualPolyline = new PolylineCtor({
+              path,
+              strokeColor: '#1d4ed8',
+              strokeWeight: 9,
+              strokeOpacity: 0.9,
+              zIndex: 50,
+              map,
+            });
+            drawnPolylines = [manualPolyline];
+          }
+        }
+
+        routePolylinesRef.current = drawnPolylines;
 
         const steps: ActiveNavStep[] = (leg?.steps || []).map((s: any) => {
-          const endLoc = s.endLocation;
+          const endCoord = toSafeCoord(s.endLocation) || validDest;
+          const stepMeters = toFiniteNumber(s.distanceMeters, 0);
+          const stepDurMillis = toFiniteNumber(s.staticDurationMillis, 0);
           return {
-            instructions: s.instructions || 'Siga em frente',
-            maneuver: s.maneuver || '',
-            endLat: typeof endLoc?.lat === 'function' ? endLoc.lat() : Number(endLoc?.lat ?? destCoords.lat),
-            endLng: typeof endLoc?.lng === 'function' ? endLoc.lng() : Number(endLoc?.lng ?? destCoords.lng),
+            instructions: toSafeText(s.instructions, 'Siga em frente'),
+            maneuver: toSafeText(s.maneuver, ''),
+            endLat: endCoord.lat,
+            endLng: endCoord.lng,
             distanceText:
-              s.localizedValues?.distance ||
-              (s.distanceMeters
-                ? s.distanceMeters < 1000
-                  ? `${Math.round(s.distanceMeters)} m`
-                  : `${(s.distanceMeters / 1000).toFixed(1)} km`
+              toSafeText(s.localizedValues?.distance) ||
+              (stepMeters > 0
+                ? stepMeters < 1000
+                  ? `${Math.round(stepMeters)} m`
+                  : `${(stepMeters / 1000).toFixed(1)} km`
                 : ''),
             durationText:
-              s.localizedValues?.staticDuration ||
-              (s.staticDurationMillis ? `${Math.max(1, Math.round(s.staticDurationMillis / 60000))} min` : ''),
+              toSafeText(s.localizedValues?.staticDuration) ||
+              (stepDurMillis > 0 ? `${Math.max(1, Math.round(stepDurMillis / 60000))} min` : ''),
           };
         });
 
-        const totalMeters = route.distanceMeters ?? leg?.distanceMeters ?? getDistance(originCoords, destCoords);
-        const durationMillis = route.durationMillis ?? leg?.durationMillis ?? 0;
-        const durationSeconds = durationMillis > 0 ? Math.round(durationMillis / 1000) : Math.max(60, Math.round(totalMeters / 8.33));
+        const totalMeters = toFiniteNumber(
+          route.distanceMeters ?? leg?.distanceMeters,
+          getDistance(originCoords, validDest)
+        );
+        const durationMillis = toFiniteNumber(route.durationMillis ?? leg?.durationMillis, 0);
+        const durationSeconds =
+          durationMillis > 0
+            ? Math.max(30, Math.round(durationMillis / 1000))
+            : Math.max(60, Math.round(totalMeters / 8.33));
 
         const distanceText =
-          route.localizedValues?.distance ||
-          leg?.localizedValues?.distance ||
+          toSafeText(route.localizedValues?.distance) ||
+          toSafeText(leg?.localizedValues?.distance) ||
           (totalMeters < 1000 ? `${Math.round(totalMeters)} m` : `${(totalMeters / 1000).toFixed(1)} km`);
 
         const durationText =
-          route.localizedValues?.duration ||
-          leg?.localizedValues?.duration ||
+          toSafeText(route.localizedValues?.duration) ||
+          toSafeText(leg?.localizedValues?.duration) ||
           `${Math.max(1, Math.round(durationSeconds / 60))} min`;
 
+        const safePath = path.length > 1 ? path : [originCoords, validDest];
+
         setActiveRoute({
-          path,
+          path: safePath,
           distanceText,
           durationText,
           durationSeconds,
@@ -811,96 +1002,30 @@ function InnerMapController({
                   {
                     instructions: 'Siga em direção ao destino',
                     maneuver: '',
-                    endLat: destCoords.lat,
-                    endLng: destCoords.lng,
+                    endLat: validDest.lat,
+                    endLng: validDest.lng,
                     distanceText,
                     durationText,
                   },
                 ],
+          isFallback: drawnPolylines.length === 0,
         });
         setCurrentStepIndex(0);
         lastSpokenStepRef.current = -1;
       } catch (e) {
         if (cancelled) return;
-        console.warn('Routes API computeRoutes failed, attempting legacy DirectionsService fallback:', e);
-
-        // Fallback to legacy DirectionsService for robust compatibility
-        try {
-          const directionsLib = (await google.maps.importLibrary('routes')) as any;
-          const directionsService = new directionsLib.DirectionsService();
-          const result = await directionsService.route({
-            origin: originCoords,
-            destination: destCoords,
-            travelMode: google.maps.TravelMode.DRIVING,
-            provideRouteAlternatives: false,
-          });
-
-          if (cancelled) return;
-
-          if (result && result.routes && result.routes.length > 0) {
-            const leg = result.routes[0].legs[0];
-            const rawSteps = leg?.steps || [];
-            const steps: ActiveNavStep[] = rawSteps.map((s: any) => ({
-              instructions: s.instructions || 'Siga em frente',
-              maneuver: s.maneuver || '',
-              endLat: s.end_location ? s.end_location.lat() : destCoords.lat,
-              endLng: s.end_location ? s.end_location.lng() : destCoords.lng,
-              distanceText: s.distance?.text || '',
-              durationText: s.duration?.text || '',
-            }));
-
-            const path = result.routes[0].overview_path.map((pt: any) => ({
-              lat: pt.lat(),
-              lng: pt.lng(),
-            }));
-
-            clearRoutePolylines();
-            const fallbackPolyline = new google.maps.Polyline({
-              path,
-              strokeColor: '#1d4ed8',
-              strokeWeight: 9,
-              strokeOpacity: 0.9,
-              zIndex: 50,
-              map,
-            });
-            routePolylinesRef.current = [fallbackPolyline];
-
-            const distanceText = leg?.distance?.text || '1 km';
-            const durationText = leg?.duration?.text || '3 min';
-            const durationSeconds = leg?.duration?.value || Math.max(60, Math.round((leg?.distance?.value || 1000) / 8.33));
-
-            setActiveRoute({
-              path,
-              distanceText,
-              durationText,
-              durationSeconds,
-              steps: steps.length > 0 ? steps : [{
-                instructions: 'Siga em direção ao destino',
-                maneuver: '',
-                endLat: destCoords.lat,
-                endLng: destCoords.lng,
-                distanceText,
-                durationText,
-              }],
-            });
-            setCurrentStepIndex(0);
-            lastSpokenStepRef.current = -1;
-            return;
-          }
-        } catch (dirErr) {
-          console.warn('Legacy DirectionsService fallback also failed:', dirErr);
-        }
+        console.warn('Routes API computeRoutes failed, drawing safe direct-line fallback:', e);
 
         clearRoutePolylines();
-        const directMeters = getDistance(originCoords, destCoords);
+        const directMeters = toFiniteNumber(getDistance(originCoords, validDest), 100);
         const distText =
           directMeters < 1000 ? `${Math.round(directMeters)} m` : `${(directMeters / 1000).toFixed(1)} km`;
         const estSeconds = Math.max(60, Math.round(directMeters / 8.33));
         const durText = `${Math.max(1, Math.round(estSeconds / 60))} min`;
 
-        // Fallback direct-line route so UI stays responsive without retry loops
+        // Draw safe direct-line route via Google Maps Polyline without legacy DirectionsService
         setActiveRoute({
-          path: [originCoords, destCoords],
+          path: [originCoords, validDest],
           distanceText: distText,
           durationText: durText,
           durationSeconds: estSeconds,
@@ -908,8 +1033,8 @@ function InnerMapController({
             {
               instructions: 'Siga em direção ao destino marcado no mapa',
               maneuver: '',
-              endLat: destCoords.lat,
-              endLng: destCoords.lng,
+              endLat: validDest.lat,
+              endLng: validDest.lng,
               distanceText: distText,
               durationText: durText,
             },
@@ -918,7 +1043,7 @@ function InnerMapController({
         });
         setCurrentStepIndex(0);
         if (targetChanged || manualTriggered) {
-          showToast?.('Rota calculada em linha direta.');
+          showToast?.('Rota direta exibida. Verifique a conexão ou a Routes API para rotas pelas ruas.');
         }
       } finally {
         if (!cancelled) {
@@ -934,32 +1059,34 @@ function InnerMapController({
       cancelled = true;
       isRoutingInProgressRef.current = false;
     };
-  }, [navigationTarget, routesLib, map, userLocation?.lat, userLocation?.lng, voiceEnabled, manualRecalcCount]);
+  }, [navigationTarget?.lat, navigationTarget?.lng, routesLib, mapsLib, map, userLocation?.lat, userLocation?.lng, voiceEnabled, manualRecalcCount]);
 
   // Handle Pro Turn-by-Turn logic
   useEffect(() => {
     if (!activeRoute || !userLocation || !navigationTarget) return;
 
     const steps = activeRoute.steps;
-    if (!steps || currentStepIndex >= steps.length) return;
+    if (!steps || steps.length === 0) return;
+    const safeIdx = Math.min(currentStepIndex, steps.length - 1);
+    const currentStep = steps[safeIdx];
+    if (!currentStep || !Number.isFinite(currentStep.endLat) || !Number.isFinite(currentStep.endLng)) return;
 
-    const currentStep = steps[currentStepIndex];
     const stepEnd = { lat: currentStep.endLat, lng: currentStep.endLng };
     const distToStepEnd = getDistance(userLocation, stepEnd);
 
     if (voiceEnabled) {
       const stepText = stripHtml(currentStep.instructions);
-      if (lastSpokenStepRef.current !== currentStepIndex) {
-        lastSpokenStepRef.current = currentStepIndex;
+      if (stepText && lastSpokenStepRef.current !== safeIdx) {
+        lastSpokenStepRef.current = safeIdx;
         speakText(stepText);
-      } else if (distToStepEnd < 150 && distToStepEnd > 110 && !lastSpokenProximityRef.current) {
+      } else if (stepText && distToStepEnd < 150 && distToStepEnd > 110 && !lastSpokenProximityRef.current) {
         lastSpokenProximityRef.current = true;
         speakText(`Em 150 metros, ${stepText}`);
       }
     }
 
-    if (distToStepEnd < 25 && currentStepIndex < steps.length - 1) {
-      setCurrentStepIndex((prev) => prev + 1);
+    if (distToStepEnd < 25 && safeIdx < steps.length - 1) {
+      setCurrentStepIndex((prev) => Math.min(steps.length - 1, prev + 1));
       lastSpokenProximityRef.current = false;
     }
   }, [userLocation?.lat, userLocation?.lng, activeRoute, currentStepIndex, voiceEnabled, navigationTarget]);
@@ -1115,8 +1242,22 @@ function InnerMapController({
 
   // When a place is clicked/selected in the list, search or map, pan the map and zoom in closely to the establishment
   const lastSelectedPlaceIdRef = useRef<string | null>(null);
+  const wasViewingPlaceRef = useRef(false);
   useEffect(() => {
-    if (!map || !activeSelectedPlace) return;
+    if (!activeSelectedPlace) {
+      lastSelectedPlaceIdRef.current = null;
+      if (wasViewingPlaceRef.current) {
+        wasViewingPlaceRef.current = false;
+        if (!searchAnchor && (isTrackingLocation || navigationTarget)) {
+          setIsFollowingUser(true);
+          lastCameraPosRef.current = null;
+        }
+      }
+      return;
+    }
+
+    wasViewingPlaceRef.current = true;
+    if (!map) return;
     const placeId = (activeSelectedPlace as any).id || (activeSelectedPlace as any).placeId || `${activeSelectedPlace.lat}_${activeSelectedPlace.lng}`;
     if (lastSelectedPlaceIdRef.current === placeId) return;
     lastSelectedPlaceIdRef.current = placeId;
@@ -1124,7 +1265,7 @@ function InnerMapController({
     setIsFollowingUser(false);
     safePanTo({ lat: activeSelectedPlace.lat, lng: activeSelectedPlace.lng });
     map.setZoom(17);
-  }, [activeSelectedPlace, map]);
+  }, [activeSelectedPlace, map, searchAnchor, isTrackingLocation, navigationTarget]);
 
   // Handle programmatic focus (like search selection or manual locate button)
   useEffect(() => {
@@ -1143,6 +1284,38 @@ function InnerMapController({
   const lastCameraTiltRef = useRef<number | null>(null);
   const followTrailingTimerRef = useRef<number | null>(null);
 
+  // Effective forward heading for the vehicle during navigation:
+  // Prioritizes GPS travel direction, then active route bearing ahead, then compass fallback
+  const effectiveNavigationHeading = useMemo<number | null>(() => {
+    if (!navigationTarget) return null;
+    if (
+      userLocation?.heading !== undefined &&
+      userLocation?.heading !== null &&
+      Number.isFinite(userLocation.heading)
+    ) {
+      return ((Math.round(userLocation.heading) % 360) + 360) % 360;
+    }
+    if (
+      userLocation &&
+      Number.isFinite(userLocation.lat) &&
+      Number.isFinite(userLocation.lng)
+    ) {
+      return Math.round(getRouteAheadBearing(userLocation, activeRoute?.path, navigationTarget)) % 360;
+    }
+    if (mapHeading !== undefined && mapHeading !== null && Number.isFinite(mapHeading)) {
+      return ((Math.round(mapHeading) % 360) + 360) % 360;
+    }
+    return 0;
+  }, [
+    navigationTarget?.lat,
+    navigationTarget?.lng,
+    userLocation?.lat,
+    userLocation?.lng,
+    userLocation?.heading,
+    activeRoute,
+    mapHeading,
+  ]);
+
   useEffect(() => {
     if (isFollowingUser) {
       // Force immediate re-centering when following mode turns back on
@@ -1151,12 +1324,22 @@ function InnerMapController({
   }, [isFollowingUser]);
 
   useEffect(() => {
+    if (navigationTarget) {
+      // Force immediate heading-up alignment when navigation starts or route updates
+      lastAppliedHeadingRef.current = -999;
+      lastCameraPosRef.current = null;
+    }
+  }, [navigationTarget?.lat, navigationTarget?.lng, activeRoute]);
+
+  useEffect(() => {
     if (!map || !userLocation || !isFollowingUser) return;
     if (searchAnchor || activeSelectedPlace) return;
 
     const applyCenterCamera = () => {
       const now = Date.now();
-      const rawHeading = mapHeading ?? userLocation.heading;
+      const rawHeading = navigationTarget
+        ? effectiveNavigationHeading
+        : (mapHeading ?? userLocation.heading);
       const normalizedHeading =
         rawHeading !== undefined && rawHeading !== null && !isNaN(rawHeading)
           ? ((Math.round(rawHeading) % 360) + 360) % 360
@@ -1169,12 +1352,13 @@ function InnerMapController({
       const targetZoom = navigationTarget
         ? getNavigationZoomByDistance(getDistance(userLocation, navigationTarget))
         : undefined;
-      const targetTilt = navigationTarget ? 45 : 0;
+      // Keep tilt at 0 to prevent WebGL GPU context loss / white screen on Android WebView
+      const targetTilt = 0;
 
       const headingChanged =
         normalizedHeading !== null &&
         (lastAppliedHeadingRef.current === -999 ||
-          shortestAngleDiff(normalizedHeading, lastAppliedHeadingRef.current) >= 3);
+          shortestAngleDiff(normalizedHeading, lastAppliedHeadingRef.current) >= 2);
       const zoomChanged = targetZoom !== undefined && lastCameraZoomRef.current !== targetZoom;
       const tiltChanged = lastCameraTiltRef.current !== targetTilt;
 
@@ -1192,27 +1376,38 @@ function InnerMapController({
 
       // Keep user's exact position centered in the middle of the page
       const centerToApply = { lat: userLocation.lat, lng: userLocation.lng };
+      if (!Number.isFinite(centerToApply.lat) || !Number.isFinite(centerToApply.lng)) return;
 
-      if (typeof (map as any).moveCamera === 'function') {
-        const cameraOptions: google.maps.CameraOptions = { center: centerToApply };
-        if (targetZoom !== undefined) cameraOptions.zoom = targetZoom;
-        if (tiltChanged) cameraOptions.tilt = targetTilt;
+      try {
+        if (typeof (map as any).moveCamera === 'function') {
+          const cameraOptions: google.maps.CameraOptions = { center: centerToApply };
+          if (targetZoom !== undefined) cameraOptions.zoom = targetZoom;
+          if (tiltChanged) cameraOptions.tilt = targetTilt;
+          if (normalizedHeading !== null && (navigationTarget || headingChanged)) {
+            cameraOptions.heading = normalizedHeading;
+          }
+          (map as any).moveCamera(cameraOptions);
+        } else {
+          map.panTo(centerToApply);
+          if (zoomChanged && targetZoom !== undefined) map.setZoom(targetZoom);
+          if (tiltChanged && typeof map.setTilt === 'function') map.setTilt(targetTilt);
+          if (headingChanged && normalizedHeading !== null && typeof map.setHeading === 'function') {
+            map.setHeading(normalizedHeading);
+          }
+        }
         if (normalizedHeading !== null && (navigationTarget || headingChanged)) {
-          cameraOptions.heading = normalizedHeading;
+          currentMapHeadingRef.current = normalizedHeading;
+          setCurrentMapHeading(normalizedHeading);
         }
-        (map as any).moveCamera(cameraOptions);
-      } else {
-        map.panTo(centerToApply);
-        if (zoomChanged && targetZoom !== undefined) map.setZoom(targetZoom);
-        if (tiltChanged) map.setTilt(targetTilt);
-        if (headingChanged && normalizedHeading !== null && typeof map.setHeading === 'function') {
-          map.setHeading(normalizedHeading);
-        }
+      } catch (camErr) {
+        try {
+          map.setCenter(centerToApply);
+        } catch {}
       }
     };
 
     const now = Date.now();
-    const minInterval = navigationTarget ? 350 : 400;
+    const minInterval = navigationTarget ? 250 : 400;
     const elapsed = now - lastCameraUpdateTimeRef.current;
 
     if (followTrailingTimerRef.current !== null) {
@@ -1220,7 +1415,7 @@ function InnerMapController({
       followTrailingTimerRef.current = null;
     }
 
-    if (elapsed >= minInterval || lastCameraPosRef.current === null) {
+    if (elapsed >= minInterval || lastCameraPosRef.current === null || lastAppliedHeadingRef.current === -999) {
       applyCenterCamera();
     } else {
       followTrailingTimerRef.current = window.setTimeout(() => {
@@ -1235,7 +1430,7 @@ function InnerMapController({
         followTrailingTimerRef.current = null;
       }
     };
-  }, [userLocation?.lat, userLocation?.lng, userLocation?.heading, mapHeading, map, navigationTarget, isFollowingUser, searchAnchor?.lat, searchAnchor?.lng, activeSelectedPlace]);
+  }, [userLocation?.lat, userLocation?.lng, userLocation?.heading, mapHeading, effectiveNavigationHeading, map, navigationTarget, isFollowingUser, searchAnchor?.lat, searchAnchor?.lng, activeSelectedPlace]);
 
   // Keep user position centered in the middle of the page when the viewport resizes
   useEffect(() => {
@@ -1762,6 +1957,8 @@ function InnerMapController({
   const latDelta = 1000 / 111320; // ~0.009 graus (1km)
   const lngDelta = 1000 / (111320 * Math.cos((centerLat * Math.PI) / 180)); // ~0.010 graus
 
+  const canUseVectorMap = useMemo(() => supportsWebGL(), []);
+
   return (
     <>
       {/* Real-time Radar Scan Animation (Varredura) */}
@@ -1798,46 +1995,22 @@ function InnerMapController({
         defaultHeading={0}
         defaultTilt={0}
         mapId="DEMO_MAP_ID"
+        renderingType={canUseVectorMap ? 'VECTOR' : undefined}
         gestureHandling="greedy"
-        options={{
-          minZoom: 3,
-          maxZoom: 21,
-          tiltInteractionEnabled: true,
-          headingInteractionEnabled: true,
-          disableDoubleClickZoom: false,
-          zoomControl: false,
-          rotateControl: true,
-          cameraControl: false,
-          scaleControl: false,
-          mapTypeControl: false,
-          fullscreenControl: false,
-          streetViewControl: false,
-          renderingType: "VECTOR"
-        } as any}
+        minZoom={3}
+        maxZoom={21}
+        tiltInteractionEnabled={false}
+        headingInteractionEnabled={true}
+        disableDoubleClickZoom={false}
+        zoomControl={false}
+        rotateControl={true}
+        cameraControl={false}
+        scaleControl={false}
+        mapTypeControl={false}
+        fullscreenControl={false}
+        streetViewControl={false}
         internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
         style={{ width: '100%', height: '100vh', cursor: isPinningMode ? 'crosshair' : 'grab' }}
-        styles={[
-          {
-            featureType: "poi.business",
-            stylers: [{ visibility: "off" }]
-          },
-          {
-            featureType: "poi.attraction",
-            stylers: [{ visibility: "off" }]
-          },
-          {
-            featureType: "poi.medical",
-            stylers: [{ visibility: "off" }]
-          },
-          {
-            featureType: "poi.place_of_worship",
-            stylers: [{ visibility: "off" }]
-          },
-          {
-            featureType: "poi.sports_complex",
-            stylers: [{ visibility: "off" }]
-          }
-        ]}
         onClick={(e) => {
           if (e.detail && e.detail.latLng) {
             const placeId = e.detail.placeId;
@@ -1973,36 +2146,72 @@ function InnerMapController({
           />
         )}
 
-        {/* User Current Location Marker */}
-        {userLocation && (
-          <AdvancedMarker position={userLocation} title="Sua Localização" zIndex={200}>
-            <div className="relative flex items-center justify-center pointer-events-none">
-              {/* Dynamic Directional Field-of-View Cone (Facing beam) */}
-              {(mapHeading !== undefined || userLocation.heading !== undefined) && (
-                <div 
-                  className="absolute -top-14 w-28 h-28 pointer-events-none flex items-center justify-center transition-transform duration-75 ease-out"
+        {/* User Current Location / Car Navigation Marker */}
+        {userLocation && Number.isFinite(userLocation.lat) && Number.isFinite(userLocation.lng) && (
+          <AdvancedMarker position={{ lat: userLocation.lat, lng: userLocation.lng }} title={navigationTarget ? "Seu Veículo" : "Sua Localização"} zIndex={200}>
+            {navigationTarget ? (
+              <div
+                className="relative flex items-center justify-center pointer-events-none transition-transform duration-100 ease-out"
+                style={{
+                  transform: `rotate(${
+                    isFollowingUser
+                      ? 0
+                      : (effectiveNavigationHeading ?? 0) - currentMapHeading
+                  }deg)`,
+                  transformOrigin: '50% 50%',
+                }}
+              >
+                {/* Forward navigation beam pointing straight up */}
+                <div
+                  className="absolute -top-12 w-24 h-24 pointer-events-none opacity-65"
                   style={{
-                    transform: `rotate(${(mapHeading ?? userLocation.heading ?? 0) - currentMapHeading}deg)`,
-                    transformOrigin: '50% 50%',
+                    background: 'radial-gradient(circle at 50% 100%, rgba(37, 99, 235, 0.5) 0%, rgba(37, 99, 235, 0.16) 45%, transparent 75%)',
+                    clipPath: 'polygon(50% 50%, 16% 0%, 84% 0%)',
                   }}
-                >
-                  <div 
-                    className="w-full h-full opacity-60"
-                    style={{
-                      background: 'radial-gradient(circle at 50% 100%, rgba(16, 185, 129, 0.45) 0%, rgba(16, 185, 129, 0.15) 45%, transparent 75%)',
-                      clipPath: 'polygon(50% 50%, 15% 0%, 85% 0%)',
-                    }}
-                  />
+                />
+                <div className="absolute w-12 h-12 bg-blue-500/30 rounded-full animate-ping" />
+                {/* Upward-pointing navigation car/arrow puck */}
+                <div className="w-10 h-10 rounded-full bg-white border-[3px] border-blue-600 shadow-2xl flex items-center justify-center relative z-10">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <path
+                      d="M12 2.5L19.5 19.5L12 15.8L4.5 19.5L12 2.5Z"
+                      fill="#2563EB"
+                      stroke="#1E3A8A"
+                      strokeWidth="1.2"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
                 </div>
-              )}
-
-              <div className="absolute w-12 h-12 bg-emerald-500/40 rounded-full animate-ping" />
-
-              {/* Distinctive Custom Shape: Glowing Emerald Shield / Diamond */}
-              <div className="w-8 h-8 bg-gradient-to-tr from-emerald-600 to-teal-400 border-2 border-white rounded-2xl shadow-xl flex items-center justify-center relative z-10 rotate-45">
-                <div className="w-3 h-3 bg-white rounded-full -rotate-45 shadow-inner" />
               </div>
-            </div>
+            ) : (
+              <div className="relative flex items-center justify-center pointer-events-none">
+                {/* Dynamic Directional Field-of-View Cone (Facing beam) */}
+                {(mapHeading !== undefined || userLocation.heading !== undefined) && (
+                  <div 
+                    className="absolute -top-14 w-28 h-28 pointer-events-none flex items-center justify-center transition-transform duration-75 ease-out"
+                    style={{
+                      transform: `rotate(${(mapHeading ?? userLocation.heading ?? 0) - currentMapHeading}deg)`,
+                      transformOrigin: '50% 50%',
+                    }}
+                  >
+                    <div 
+                      className="w-full h-full opacity-60"
+                      style={{
+                        background: 'radial-gradient(circle at 50% 100%, rgba(16, 185, 129, 0.45) 0%, rgba(16, 185, 129, 0.15) 45%, transparent 75%)',
+                        clipPath: 'polygon(50% 50%, 15% 0%, 85% 0%)',
+                      }}
+                    />
+                  </div>
+                )}
+
+                <div className="absolute w-12 h-12 bg-emerald-500/40 rounded-full animate-ping" />
+
+                {/* Distinctive Custom Shape: Glowing Emerald Shield / Diamond */}
+                <div className="w-8 h-8 bg-gradient-to-tr from-emerald-600 to-teal-400 border-2 border-white rounded-2xl shadow-xl flex items-center justify-center relative z-10 rotate-45">
+                  <div className="w-3 h-3 bg-white rounded-full -rotate-45 shadow-inner" />
+                </div>
+              </div>
+            )}
           </AdvancedMarker>
         )}
 
@@ -2116,28 +2325,71 @@ function InnerMapController({
         </div>
       )}
 
+      {/* PRO-NAVIGATION HUD: Loading state when route is still initializing */}
+      {navigationTarget && !activeRoute && (
+        <div className="absolute top-0 left-0 right-0 z-[300] pointer-events-none flex flex-col items-center">
+          <div className="w-full max-w-lg bg-emerald-600 text-white shadow-2xl pointer-events-auto border-b border-emerald-500/30 p-4 flex items-center justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-11 h-11 bg-emerald-800/40 rounded-2xl flex items-center justify-center shrink-0">
+                <RefreshCw className="w-5 h-5 animate-spin text-white" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[10px] font-black uppercase tracking-widest text-emerald-100/80">
+                  Navegação
+                </div>
+                <div className="text-sm font-bold truncate">
+                  Calculando melhor rota...
+                </div>
+              </div>
+            </div>
+            {onStopNavigation && (
+              <button
+                type="button"
+                onClick={onStopNavigation}
+                className="bg-white/15 text-white p-2 rounded-full hover:bg-white/25 transition-colors cursor-pointer shrink-0"
+                title="Parar Navegação"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* PRO-NAVIGATION HUD: Professional Google Maps Interface */}
-      {navigationTarget && activeRoute && (
+      {navigationTarget && activeRoute && (() => {
+        const safeSteps = Array.isArray(activeRoute.steps) && activeRoute.steps.length > 0
+          ? activeRoute.steps
+          : [{
+              instructions: 'Siga em direção ao destino',
+              maneuver: '',
+              endLat: navigationTarget.lat,
+              endLng: navigationTarget.lng,
+              distanceText: activeRoute.distanceText || '',
+              durationText: activeRoute.durationText || '',
+            }];
+        const safeStepIdx = Math.min(currentStepIndex, safeSteps.length - 1);
+        const currentStep = safeSteps[safeStepIdx];
+        const safeInstrText = stripHtml(currentStep?.instructions) || 'Siga na direção indicada';
+        const instrLower = safeInstrText.toLowerCase();
+        const maneuverLower = toSafeText(currentStep?.maneuver, '').toLowerCase();
+        const safeDurSecs = Number.isFinite(activeRoute.durationSeconds) && activeRoute.durationSeconds > 0
+          ? activeRoute.durationSeconds
+          : 60;
+
+        return (
         <div className="absolute top-0 left-0 right-0 z-[300] pointer-events-none flex flex-col items-center">
           {/* Main Direction Card */}
-          <motion.div 
-            initial={{ y: -100, opacity: 0 }}
-            animate={{ y: 0, opacity: 1 }}
-            className="w-full max-w-lg bg-emerald-600 text-white shadow-2xl overflow-hidden pointer-events-auto border-b border-emerald-500/30"
-          >
+          <div className="w-full max-w-lg bg-emerald-600 text-white shadow-2xl overflow-hidden pointer-events-auto border-b border-emerald-500/30">
             <div className="p-4 flex items-center gap-4">
               {/* Maneuver Icon Box */}
               <div className="w-16 h-16 bg-emerald-800/40 rounded-2xl flex items-center justify-center shrink-0 border border-white/10 shadow-inner">
                 {(() => {
-                  const step = activeRoute.steps[currentStepIndex];
-                  const instr = (step?.instructions || '').toLowerCase();
-                  const maneuver = (step?.maneuver || '').toLowerCase();
-                  
-                  if (maneuver.includes('right') || instr.includes('direita')) return <div className="flex flex-col items-center"><Navigation className="w-9 h-9 rotate-90 text-white" /><span className="text-[8px] font-black mt-1">DIREITA</span></div>;
-                  if (maneuver.includes('left') || instr.includes('esquerda')) return <div className="flex flex-col items-center"><Navigation className="w-9 h-9 -rotate-90 text-white" /><span className="text-[8px] font-black mt-1">ESQUERDA</span></div>;
-                  if (maneuver.includes('uturn') || maneuver.includes('u-turn') || instr.includes('retorno')) return <div className="flex flex-col items-center"><RotateCcw className="w-8 h-8 text-white" /><span className="text-[8px] font-black mt-1">RETORNO</span></div>;
-                  if (maneuver.includes('roundabout') || instr.includes('rotatória') || instr.includes('roundabout')) return <div className="flex flex-col items-center"><RotateCw className="w-8 h-8 text-white" /><span className="text-[8px] font-black mt-1">ROTATÓRIA</span></div>;
-                  if (maneuver.includes('straight') || instr.includes('reto') || instr.includes('straight')) return <div className="flex flex-col items-center"><Navigation className="w-8 h-8 text-white" /><span className="text-[8px] font-black mt-1">RETO</span></div>;
+                  if (maneuverLower.includes('right') || instrLower.includes('direita')) return <div className="flex flex-col items-center"><Navigation className="w-9 h-9 rotate-90 text-white" /><span className="text-[8px] font-black mt-1">DIREITA</span></div>;
+                  if (maneuverLower.includes('left') || instrLower.includes('esquerda')) return <div className="flex flex-col items-center"><Navigation className="w-9 h-9 -rotate-90 text-white" /><span className="text-[8px] font-black mt-1">ESQUERDA</span></div>;
+                  if (maneuverLower.includes('uturn') || maneuverLower.includes('u-turn') || instrLower.includes('retorno')) return <div className="flex flex-col items-center"><RotateCcw className="w-8 h-8 text-white" /><span className="text-[8px] font-black mt-1">RETORNO</span></div>;
+                  if (maneuverLower.includes('roundabout') || instrLower.includes('rotatória') || instrLower.includes('roundabout')) return <div className="flex flex-col items-center"><RotateCw className="w-8 h-8 text-white" /><span className="text-[8px] font-black mt-1">ROTATÓRIA</span></div>;
+                  if (maneuverLower.includes('straight') || instrLower.includes('reto') || instrLower.includes('straight')) return <div className="flex flex-col items-center"><Navigation className="w-8 h-8 text-white" /><span className="text-[8px] font-black mt-1">RETO</span></div>;
                   
                   return <div className="flex flex-col items-center"><Navigation className="w-9 h-9 text-white" /><span className="text-[8px] font-black mt-1">SIGA</span></div>;
                 })()}
@@ -2147,13 +2399,13 @@ function InnerMapController({
                 <div className="flex items-center justify-between mb-0.5">
                   <div className="flex items-center gap-2">
                     <span className="text-emerald-100 text-[10px] font-black tracking-[0.2em] uppercase opacity-70">
-                      {currentStepIndex >= activeRoute.steps.length - 1 ? 'Chegada' : 'Siga'}
+                      {safeStepIdx >= safeSteps.length - 1 ? 'Chegada' : 'Siga'}
                     </span>
                     <span className="text-xl font-black tabular-nums">
                       {(() => {
-                        const step = activeRoute.steps[currentStepIndex];
-                        if (!step || !userLocation) return '--';
-                        const dist = getDistance(userLocation, { lat: step.endLat, lng: step.endLng });
+                        if (!currentStep || !userLocation || !Number.isFinite(currentStep.endLat) || !Number.isFinite(currentStep.endLng)) return '--';
+                        const dist = getDistance(userLocation, { lat: currentStep.endLat, lng: currentStep.endLng });
+                        if (!Number.isFinite(dist)) return '--';
                         return dist < 1000 ? `${Math.round(dist)} m` : `${(dist / 1000).toFixed(1)} km`;
                       })()}
                     </span>
@@ -2179,9 +2431,7 @@ function InnerMapController({
                 </div>
 
                 <div className="text-[17px] font-bold leading-tight line-clamp-2 pr-2">
-                  {activeRoute.steps[currentStepIndex]?.instructions 
-                    ? stripHtml(activeRoute.steps[currentStepIndex].instructions)
-                    : 'Siga na direção indicada'}
+                  {safeInstrText}
                 </div>
                 
                 <div className="flex items-center gap-3 mt-1.5">
@@ -2210,58 +2460,50 @@ function InnerMapController({
             </div>
             
             {/* Steps Panel */}
-            <AnimatePresence>
-              {showSteps && (
-                <motion.div 
-                  initial={{ height: 0 }}
-                  animate={{ height: 'auto' }}
-                  exit={{ height: 0 }}
-                  className="bg-emerald-800/90 backdrop-blur-md overflow-hidden"
-                >
-                  <div className="max-h-60 overflow-y-auto p-4 flex flex-col gap-3">
-                    {activeRoute.steps.map((step, idx) => (
-                      <div 
-                        key={idx} 
-                        className={`flex gap-3 items-start p-2 rounded-xl transition-colors ${idx === currentStepIndex ? 'bg-emerald-500/30 border border-white/20' : 'opacity-60'}`}
-                      >
-                        <div className="w-8 h-8 rounded-lg bg-white/10 flex items-center justify-center shrink-0">
-                          <Navigation className={`w-4 h-4 ${idx === currentStepIndex ? 'text-white' : 'text-emerald-300'}`} />
+            {showSteps && (
+              <div className="bg-emerald-900/95 overflow-hidden">
+                <div className="max-h-60 overflow-y-auto p-4 flex flex-col gap-3">
+                  {safeSteps.map((step, idx) => (
+                    <div 
+                      key={idx} 
+                      className={`flex gap-3 items-start p-2 rounded-xl transition-colors ${idx === safeStepIdx ? 'bg-emerald-500/30 border border-white/20' : 'opacity-60'}`}
+                    >
+                      <div className="w-8 h-8 rounded-lg bg-white/10 flex items-center justify-center shrink-0">
+                        <Navigation className={`w-4 h-4 ${idx === safeStepIdx ? 'text-white' : 'text-emerald-300'}`} />
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <div className={`text-xs ${idx === safeStepIdx ? 'font-bold text-white' : 'text-emerald-100'}`}>
+                          {stripHtml(step.instructions) || 'Siga em frente'}
                         </div>
-                        <div className="flex-1 min-w-0">
-                          <div className={`text-xs ${idx === currentStepIndex ? 'font-bold text-white' : 'text-emerald-100'}`}>
-                            {stripHtml(step.instructions)}
-                          </div>
-                          <div className="text-[10px] text-emerald-300 mt-0.5">
-                            {step.distanceText} {step.durationText ? `• ${step.durationText}` : ''}
-                          </div>
+                        <div className="text-[10px] text-emerald-300 mt-0.5">
+                          {toSafeText(step.distanceText)} {step.durationText ? `• ${toSafeText(step.durationText)}` : ''}
                         </div>
                       </div>
-                    ))}
-                  </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             
             {/* Progress Bar */}
             <div className="h-1.5 w-full bg-emerald-900/30">
-              <motion.div 
-                className="h-full bg-white shadow-[0_0_8px_rgba(255,255,255,0.5)]"
-                initial={{ width: '0%' }}
-                animate={{ width: `${((currentStepIndex + 1) / Math.max(1, activeRoute.steps.length)) * 100}%` }}
+              <div 
+                className="h-full bg-white shadow-[0_0_8px_rgba(255,255,255,0.5)] transition-all duration-300"
+                style={{ width: `${((safeStepIdx + 1) / Math.max(1, safeSteps.length)) * 100}%` }}
               />
             </div>
-          </motion.div>
+          </div>
 
           {/* Secondary Stats Info Bar */}
-          <div className="mt-2 bg-slate-900/80 backdrop-blur-xl border border-white/10 px-6 py-2 rounded-full shadow-2xl flex items-center gap-8 text-white pointer-events-auto">
+          <div className="mt-2 bg-slate-900/95 border border-white/10 px-6 py-2 rounded-full shadow-2xl flex items-center gap-8 text-white pointer-events-auto">
             <div className="flex flex-col items-center">
               <span className="text-[10px] text-slate-400 font-bold uppercase">Distância</span>
-              <span className="text-base font-black">{activeRoute.distanceText || '--'}</span>
+              <span className="text-base font-black">{toSafeText(activeRoute.distanceText, '--')}</span>
             </div>
             <div className="w-px h-8 bg-white/10" />
             <div className="flex flex-col items-center">
               <span className="text-[10px] text-slate-400 font-bold uppercase text-emerald-400">Tempo</span>
-              <span className="text-base font-black text-emerald-400">{activeRoute.durationText || '--'}</span>
+              <span className="text-base font-black text-emerald-400">{toSafeText(activeRoute.durationText, '--')}</span>
             </div>
             <div className="w-px h-8 bg-white/10" />
             <div className="flex flex-col items-center">
@@ -2269,29 +2511,25 @@ function InnerMapController({
               <span className="text-base font-black">
                 {(() => {
                   const now = new Date();
-                  const arrival = new Date(now.getTime() + activeRoute.durationSeconds * 1000);
-                  return arrival.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+                  const arrival = new Date(now.getTime() + safeDurSecs * 1000);
+                  return isNaN(arrival.getTime())
+                    ? '--:--'
+                    : arrival.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
                 })()}
               </span>
             </div>
           </div>
           
           {/* Recalculating Overlay */}
-          <AnimatePresence>
-            {isRecalculating && (
-              <motion.div 
-                initial={{ opacity: 0, scale: 0.9 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.9 }}
-                className="mt-4 bg-red-600/90 text-white px-6 py-2 rounded-2xl shadow-xl flex items-center gap-3 font-black text-sm uppercase tracking-widest border border-red-500"
-              >
-                <RefreshCw className="w-5 h-5 animate-spin" />
-                Recalculando Rota...
-              </motion.div>
-            )}
-          </AnimatePresence>
+          {isRecalculating && (
+            <div className="mt-4 bg-red-600/95 text-white px-6 py-2 rounded-2xl shadow-xl flex items-center gap-3 font-black text-sm uppercase tracking-widest border border-red-500">
+              <RefreshCw className="w-5 h-5 animate-spin" />
+              Recalculando Rota...
+            </div>
+          )}
         </div>
-      )}
+        );
+      })()}
 
 
 
@@ -2344,23 +2582,30 @@ function InnerMapController({
               setIsFollowingUser(nextVal);
               if (map) {
                 markProgrammaticCamera(400);
-                const targetTilt = nextVal && navigationTarget ? 45 : 0;
-                if (nextVal) {
-                  if (userLocation) {
-                    const heading = mapHeading ?? userLocation?.heading ?? 0;
-                    if (typeof (map as any).moveCamera === 'function') {
-                      (map as any).moveCamera({ center: { lat: userLocation.lat, lng: userLocation.lng }, heading, tilt: targetTilt });
-                    } else {
-                      map.setCenter({ lat: userLocation.lat, lng: userLocation.lng });
+                const targetTilt = 0;
+                try {
+                  if (nextVal) {
+                    if (userLocation && Number.isFinite(userLocation.lat) && Number.isFinite(userLocation.lng)) {
+                      const heading = navigationTarget
+                        ? (effectiveNavigationHeading ?? 0)
+                        : (mapHeading ?? userLocation?.heading ?? 0);
+                      lastAppliedHeadingRef.current = heading;
+                      currentMapHeadingRef.current = heading;
+                      setCurrentMapHeading(heading);
+                      if (typeof (map as any).moveCamera === 'function') {
+                        (map as any).moveCamera({ center: { lat: userLocation.lat, lng: userLocation.lng }, heading, tilt: targetTilt });
+                      } else {
+                        map.setCenter({ lat: userLocation.lat, lng: userLocation.lng });
+                        if (typeof map.setTilt === 'function') map.setTilt(targetTilt);
+                        if (typeof map.setHeading === 'function') map.setHeading(heading);
+                      }
+                    } else if (typeof map.setTilt === 'function') {
                       map.setTilt(targetTilt);
-                      map.setHeading(heading);
                     }
-                  } else {
-                    map.setTilt(targetTilt);
+                  } else if (typeof map.setTilt === 'function') {
+                    map.setTilt(0);
                   }
-                } else {
-                  map.setTilt(0);
-                }
+                } catch {}
               }
             }}
             className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl shadow-lg border text-xs font-semibold backdrop-blur-sm active:scale-95 transition-all cursor-pointer ${
@@ -2378,11 +2623,29 @@ function InnerMapController({
           <button
             onClick={() => {
               setIsFollowingUser(true);
+              lastAppliedHeadingRef.current = -999;
+              lastCameraPosRef.current = null;
               if (onLocateUser) {
                 onLocateUser();
               }
               if (map && userLocation) {
-                safePanTo({ lat: userLocation.lat, lng: userLocation.lng }, false);
+                if (navigationTarget && typeof (map as any).moveCamera === 'function') {
+                  const heading = effectiveNavigationHeading ?? 0;
+                  markProgrammaticCamera(400);
+                  try {
+                    (map as any).moveCamera({
+                      center: { lat: userLocation.lat, lng: userLocation.lng },
+                      heading,
+                      tilt: 0,
+                    });
+                    currentMapHeadingRef.current = heading;
+                    setCurrentMapHeading(heading);
+                  } catch {
+                    safePanTo({ lat: userLocation.lat, lng: userLocation.lng }, false);
+                  }
+                } else {
+                  safePanTo({ lat: userLocation.lat, lng: userLocation.lng }, false);
+                }
               }
             }}
             className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl shadow-lg border text-xs font-semibold backdrop-blur-sm active:scale-95 transition-all bg-white/95 text-slate-700 border-slate-200 hover:bg-white cursor-pointer"

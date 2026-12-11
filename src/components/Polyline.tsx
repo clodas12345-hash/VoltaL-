@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { useMap } from '@vis.gl/react-google-maps';
+import { useMap, useMapsLibrary } from '@vis.gl/react-google-maps';
 
 interface PolylineProps {
   path: google.maps.LatLng[] | google.maps.LatLngLiteral[];
@@ -8,31 +8,62 @@ interface PolylineProps {
 
 export function Polyline({ path, options }: PolylineProps) {
   const map = useMap();
+  const mapsLib = useMapsLibrary('maps');
   const polylineRef = useRef<google.maps.Polyline | null>(null);
 
   useEffect(() => {
-    if (!map) return;
+    const PolylineCtor =
+      mapsLib?.Polyline ||
+      (typeof google !== 'undefined' ? google.maps?.Polyline : undefined);
 
-    if (!polylineRef.current) {
-      polylineRef.current = new google.maps.Polyline({
-        map,
-        path,
-        ...options
-      });
-    } else {
-      polylineRef.current.setPath(path);
-      if (options) {
-        polylineRef.current.setOptions(options);
+    if (!map || !PolylineCtor) return;
+
+    const validPath = Array.isArray(path)
+      ? path.filter((pt: any) => {
+          if (!pt) return false;
+          const lat = typeof pt.lat === 'function' ? pt.lat() : Number(pt.lat);
+          const lng = typeof pt.lng === 'function' ? pt.lng() : Number(pt.lng);
+          return Number.isFinite(lat) && Number.isFinite(lng);
+        })
+      : [];
+
+    if (validPath.length < 2) {
+      if (polylineRef.current) {
+        try {
+          polylineRef.current.setMap(null);
+        } catch {}
+        polylineRef.current = null;
       }
+      return;
+    }
+
+    try {
+      if (!polylineRef.current) {
+        polylineRef.current = new PolylineCtor({
+          map,
+          path: validPath,
+          ...options,
+        });
+      } else {
+        polylineRef.current.setPath(validPath);
+        if (options) {
+          polylineRef.current.setOptions(options);
+        }
+        polylineRef.current.setMap(map);
+      }
+    } catch (err) {
+      console.warn('Polyline render error:', err);
     }
 
     return () => {
       if (polylineRef.current) {
-        polylineRef.current.setMap(null);
+        try {
+          polylineRef.current.setMap(null);
+        } catch {}
         polylineRef.current = null;
       }
     };
-  }, [map, path, options]);
+  }, [map, mapsLib, path, options]);
 
   return null;
 }
