@@ -311,7 +311,7 @@ function InnerMapController({
   const [hoveredPin, setHoveredPin] = useState<string | null>(null);
   const [isStreetViewActive, setIsStreetViewActive] = useState(false);
   const [currentStreetName, setCurrentStreetName] = useState<string | null>(null);
-  const [isFollowingUser, setIsFollowingUser] = useState<boolean>(false);
+  const [isFollowingUser, setIsFollowingUser] = useState<boolean>(true);
   const [isScanning, setIsScanning] = useState(false);
 
   useEffect(() => {
@@ -441,17 +441,25 @@ function InnerMapController({
     };
   }, [searchAnchor?.lat, searchAnchor?.lng, searchAnchor?.label]);
 
-  // Keep following mode active when radar is on or tracking is requested
+  // Keep following mode active when radar is on or tracking is requested (unless searching a pinned area)
   useEffect(() => {
-    if (radarConfig?.isActive || isTrackingLocation) {
+    if (searchAnchor) {
+      setIsFollowingUser(false);
+    } else if (radarConfig?.isActive || isTrackingLocation) {
       setIsFollowingUser(true);
     }
-  }, [radarConfig?.isActive, isTrackingLocation]);
+  }, [radarConfig?.isActive, isTrackingLocation, searchAnchor?.lat, searchAnchor?.lng]);
 
-  // Reset to following mode when navigation target starts
+  // Reset to following mode when navigation starts or stops
   useEffect(() => {
     if (navigationTarget) {
       setIsFollowingUser(true);
+    } else if (!searchAnchor && isTrackingLocation) {
+      setIsFollowingUser(true);
+      if (map) {
+        markProgrammaticCamera(350);
+        if (typeof map.setTilt === 'function') map.setTilt(0);
+      }
     }
   }, [navigationTarget]);
 
@@ -460,9 +468,12 @@ function InnerMapController({
     if (onRecenter) onRecenter();
     if (!map) return;
 
-    // Center immediately to current known user position or navigation target
+    const targetTilt = navigationTarget ? 45 : 0;
+
+    // Center immediately in the exact middle of the viewport
     const currentPos = userLocation || (navigationTarget ? { lat: navigationTarget.lat, lng: navigationTarget.lng } : null);
     if (currentPos) {
+      markProgrammaticCamera(400);
       map.setCenter({ lat: currentPos.lat, lng: currentPos.lng });
     }
     if (userLocation && navigationTarget) {
@@ -474,7 +485,7 @@ function InnerMapController({
     if (userLocation?.heading) {
       map.setHeading(userLocation.heading);
     }
-    map.setTilt(45);
+    map.setTilt(targetTilt);
 
     // Query live real-time GPS position from device hardware to ensure exact real coordinates
     if ('geolocation' in navigator) {
@@ -483,6 +494,7 @@ function InnerMapController({
           const realLat = pos.coords.latitude;
           const realLng = pos.coords.longitude;
 
+          markProgrammaticCamera(400);
           map.panTo({ lat: realLat, lng: realLng });
           if (navigationTarget) {
             const dist = getDistance({ lat: realLat, lng: realLng }, navigationTarget);
@@ -493,7 +505,7 @@ function InnerMapController({
           if (pos.coords.heading) {
             map.setHeading(pos.coords.heading);
           }
-          map.setTilt(45);
+          map.setTilt(targetTilt);
         },
         (err) => console.warn('Could not query direct GPS in handleRecenter:', err),
         { enableHighAccuracy: true, timeout: 6000, maximumAge: 0 }
@@ -810,7 +822,75 @@ function InnerMapController({
         lastSpokenStepRef.current = -1;
       } catch (e) {
         if (cancelled) return;
-        console.error('Routes API error:', e);
+        console.warn('Routes API computeRoutes failed, attempting legacy DirectionsService fallback:', e);
+
+        // Fallback to legacy DirectionsService for robust compatibility
+        try {
+          const directionsLib = (await google.maps.importLibrary('routes')) as any;
+          const directionsService = new directionsLib.DirectionsService();
+          const result = await directionsService.route({
+            origin: originCoords,
+            destination: destCoords,
+            travelMode: google.maps.TravelMode.DRIVING,
+            provideRouteAlternatives: false,
+          });
+
+          if (cancelled) return;
+
+          if (result && result.routes && result.routes.length > 0) {
+            const leg = result.routes[0].legs[0];
+            const rawSteps = leg?.steps || [];
+            const steps: ActiveNavStep[] = rawSteps.map((s: any) => ({
+              instructions: s.instructions || 'Siga em frente',
+              maneuver: s.maneuver || '',
+              endLat: s.end_location ? s.end_location.lat() : destCoords.lat,
+              endLng: s.end_location ? s.end_location.lng() : destCoords.lng,
+              distanceText: s.distance?.text || '',
+              durationText: s.duration?.text || '',
+            }));
+
+            const path = result.routes[0].overview_path.map((pt: any) => ({
+              lat: pt.lat(),
+              lng: pt.lng(),
+            }));
+
+            clearRoutePolylines();
+            const fallbackPolyline = new google.maps.Polyline({
+              path,
+              strokeColor: '#1d4ed8',
+              strokeWeight: 9,
+              strokeOpacity: 0.9,
+              zIndex: 50,
+              map,
+            });
+            routePolylinesRef.current = [fallbackPolyline];
+
+            const distanceText = leg?.distance?.text || '1 km';
+            const durationText = leg?.duration?.text || '3 min';
+            const durationSeconds = leg?.duration?.value || Math.max(60, Math.round((leg?.distance?.value || 1000) / 8.33));
+
+            setActiveRoute({
+              path,
+              distanceText,
+              durationText,
+              durationSeconds,
+              steps: steps.length > 0 ? steps : [{
+                instructions: 'Siga em direção ao destino',
+                maneuver: '',
+                endLat: destCoords.lat,
+                endLng: destCoords.lng,
+                distanceText,
+                durationText,
+              }],
+            });
+            setCurrentStepIndex(0);
+            lastSpokenStepRef.current = -1;
+            return;
+          }
+        } catch (dirErr) {
+          console.warn('Legacy DirectionsService fallback also failed:', dirErr);
+        }
+
         clearRoutePolylines();
         const directMeters = getDistance(originCoords, destCoords);
         const distText =
@@ -838,7 +918,7 @@ function InnerMapController({
         });
         setCurrentStepIndex(0);
         if (targetChanged || manualTriggered) {
-          showToast?.('Não foi possível obter rota detalhada; exibindo direção direta.');
+          showToast?.('Rota calculada em linha direta.');
         }
       } finally {
         if (!cancelled) {
@@ -1055,78 +1135,120 @@ function InnerMapController({
     }
   }, [focusLocationTrigger, map]);
 
-  // Throttled atomic camera following during navigation & tracking
+  // Throttled atomic camera following keeping user position always centered in the middle of the page
   const lastAppliedHeadingRef = useRef<number>(-999);
   const lastCameraUpdateTimeRef = useRef<number>(0);
   const lastCameraPosRef = useRef<{ lat: number; lng: number } | null>(null);
   const lastCameraZoomRef = useRef<number | null>(null);
   const lastCameraTiltRef = useRef<number | null>(null);
+  const followTrailingTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (isFollowingUser) {
+      // Force immediate re-centering when following mode turns back on
+      lastCameraPosRef.current = null;
+    }
+  }, [isFollowingUser]);
 
   useEffect(() => {
     if (!map || !userLocation || !isFollowingUser) return;
+    if (searchAnchor || activeSelectedPlace) return;
+
+    const applyCenterCamera = () => {
+      const now = Date.now();
+      const rawHeading = mapHeading ?? userLocation.heading;
+      const normalizedHeading =
+        rawHeading !== undefined && rawHeading !== null && !isNaN(rawHeading)
+          ? ((Math.round(rawHeading) % 360) + 360) % 360
+          : null;
+
+      const posMovedMeters = lastCameraPosRef.current
+        ? getDistance(lastCameraPosRef.current, userLocation)
+        : Infinity;
+
+      const targetZoom = navigationTarget
+        ? getNavigationZoomByDistance(getDistance(userLocation, navigationTarget))
+        : undefined;
+      const targetTilt = navigationTarget ? 45 : 0;
+
+      const headingChanged =
+        normalizedHeading !== null &&
+        (lastAppliedHeadingRef.current === -999 ||
+          shortestAngleDiff(normalizedHeading, lastAppliedHeadingRef.current) >= 3);
+      const zoomChanged = targetZoom !== undefined && lastCameraZoomRef.current !== targetZoom;
+      const tiltChanged = lastCameraTiltRef.current !== targetTilt;
+
+      if (posMovedMeters < 1 && !headingChanged && !zoomChanged && !tiltChanged) {
+        return;
+      }
+
+      lastCameraUpdateTimeRef.current = now;
+      lastCameraPosRef.current = { lat: userLocation.lat, lng: userLocation.lng };
+      if (normalizedHeading !== null) lastAppliedHeadingRef.current = normalizedHeading;
+      if (targetZoom !== undefined) lastCameraZoomRef.current = targetZoom;
+      lastCameraTiltRef.current = targetTilt;
+
+      markProgrammaticCamera(350);
+
+      // Keep user's exact position centered in the middle of the page
+      const centerToApply = { lat: userLocation.lat, lng: userLocation.lng };
+
+      if (typeof (map as any).moveCamera === 'function') {
+        const cameraOptions: google.maps.CameraOptions = { center: centerToApply };
+        if (targetZoom !== undefined) cameraOptions.zoom = targetZoom;
+        if (tiltChanged) cameraOptions.tilt = targetTilt;
+        if (normalizedHeading !== null && (navigationTarget || headingChanged)) {
+          cameraOptions.heading = normalizedHeading;
+        }
+        (map as any).moveCamera(cameraOptions);
+      } else {
+        map.panTo(centerToApply);
+        if (zoomChanged && targetZoom !== undefined) map.setZoom(targetZoom);
+        if (tiltChanged) map.setTilt(targetTilt);
+        if (headingChanged && normalizedHeading !== null && typeof map.setHeading === 'function') {
+          map.setHeading(normalizedHeading);
+        }
+      }
+    };
 
     const now = Date.now();
-    const minInterval = navigationTarget ? 400 : 500;
-    if (now - lastCameraUpdateTimeRef.current < minInterval) {
-      return;
+    const minInterval = navigationTarget ? 350 : 400;
+    const elapsed = now - lastCameraUpdateTimeRef.current;
+
+    if (followTrailingTimerRef.current !== null) {
+      window.clearTimeout(followTrailingTimerRef.current);
+      followTrailingTimerRef.current = null;
     }
 
-    const rawHeading = mapHeading ?? userLocation.heading;
-    const normalizedHeading =
-      rawHeading !== undefined && rawHeading !== null && !isNaN(rawHeading)
-        ? ((Math.round(rawHeading) % 360) + 360) % 360
-        : null;
-
-    const posMovedMeters = lastCameraPosRef.current
-      ? getDistance(lastCameraPosRef.current, userLocation)
-      : Infinity;
-
-    const targetZoom = navigationTarget
-      ? getNavigationZoomByDistance(getDistance(userLocation, navigationTarget))
-      : undefined;
-    const targetTilt = navigationTarget ? 45 : undefined;
-
-    const headingChanged =
-      normalizedHeading !== null &&
-      (lastAppliedHeadingRef.current === -999 ||
-        shortestAngleDiff(normalizedHeading, lastAppliedHeadingRef.current) >= 3);
-    const zoomChanged = targetZoom !== undefined && lastCameraZoomRef.current !== targetZoom;
-    const tiltChanged = targetTilt !== undefined && lastCameraTiltRef.current !== targetTilt;
-
-    if (posMovedMeters < 2 && !headingChanged && !zoomChanged && !tiltChanged) {
-      return;
-    }
-
-    lastCameraUpdateTimeRef.current = now;
-    lastCameraPosRef.current = { lat: userLocation.lat, lng: userLocation.lng };
-    if (normalizedHeading !== null) lastAppliedHeadingRef.current = normalizedHeading;
-    if (targetZoom !== undefined) lastCameraZoomRef.current = targetZoom;
-    if (targetTilt !== undefined) lastCameraTiltRef.current = targetTilt;
-
-    markProgrammaticCamera(350);
-
-    const centerToApply = navigationTarget
-      ? getOffsetLatLng(
-          { lat: userLocation.lat, lng: userLocation.lng },
-          targetZoom ?? map.getZoom() ?? 18
-        )
-      : { lat: userLocation.lat, lng: userLocation.lng };
-
-    if (typeof (map as any).moveCamera === 'function') {
-      const cameraOptions: google.maps.CameraOptions = { center: centerToApply };
-      if (targetZoom !== undefined) cameraOptions.zoom = targetZoom;
-      if (targetTilt !== undefined) cameraOptions.tilt = targetTilt;
-      if (normalizedHeading !== null) cameraOptions.heading = normalizedHeading;
-      (map as any).moveCamera(cameraOptions);
+    if (elapsed >= minInterval || lastCameraPosRef.current === null) {
+      applyCenterCamera();
     } else {
-      map.panTo(centerToApply);
-      if (zoomChanged && targetZoom !== undefined) map.setZoom(targetZoom);
-      if (tiltChanged && targetTilt !== undefined) map.setTilt(targetTilt);
-      if (headingChanged && normalizedHeading !== null && typeof map.setHeading === 'function') {
-        map.setHeading(normalizedHeading);
-      }
+      followTrailingTimerRef.current = window.setTimeout(() => {
+        followTrailingTimerRef.current = null;
+        applyCenterCamera();
+      }, minInterval - elapsed);
     }
-  }, [userLocation?.lat, userLocation?.lng, userLocation?.heading, mapHeading, map, navigationTarget, isFollowingUser]);
+
+    return () => {
+      if (followTrailingTimerRef.current !== null) {
+        window.clearTimeout(followTrailingTimerRef.current);
+        followTrailingTimerRef.current = null;
+      }
+    };
+  }, [userLocation?.lat, userLocation?.lng, userLocation?.heading, mapHeading, map, navigationTarget, isFollowingUser, searchAnchor?.lat, searchAnchor?.lng, activeSelectedPlace]);
+
+  // Keep user position centered in the middle of the page when the viewport resizes
+  useEffect(() => {
+    if (!map || !userLocation || !isFollowingUser || searchAnchor || activeSelectedPlace) return;
+    const handleViewportResize = () => {
+      markProgrammaticCamera(300);
+      map.setCenter({ lat: userLocation.lat, lng: userLocation.lng });
+    };
+    window.addEventListener('resize', handleViewportResize, { passive: true });
+    return () => {
+      window.removeEventListener('resize', handleViewportResize);
+    };
+  }, [map, userLocation?.lat, userLocation?.lng, isFollowingUser, searchAnchor?.lat, searchAnchor?.lng, activeSelectedPlace]);
 
   // Throttled reverse geocode (skipped while navigating to avoid API/render overhead)
   const lastGeocodedLocRef = useRef<{ lat: number; lng: number } | null>(null);
@@ -1536,7 +1658,17 @@ function InnerMapController({
       if (cancelled) return;
 
       onSearchResultsUpdate(pins);
-      setIsFollowingUser(false);
+      // Keep user's position centered when searching nearby around their own GPS,
+      // and only pause auto-centering when pinning another area or jumping to a distant address
+      const closestDistPreview = pins.reduce((min, pin) => {
+        const d = getDistance(centerCoords, { lat: pin.lat, lng: pin.lng });
+        return d < min ? d : min;
+      }, Infinity);
+      if (searchAnchor || isAddressQuery || closestDistPreview > maxRadiusLimit) {
+        setIsFollowingUser(false);
+      } else {
+        setIsFollowingUser(true);
+      }
 
       if (pins.length === 0) {
         showToast?.(`Nenhum endereço ou local encontrado para "${trimmedQuery}"`);
@@ -1684,14 +1816,6 @@ function InnerMapController({
         } as any}
         internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
         style={{ width: '100%', height: '100vh', cursor: isPinningMode ? 'crosshair' : 'grab' }}
-        onDrag={() => {
-          setIsFollowingUser(false);
-          if (onMapDragStart) onMapDragStart();
-        }}
-        onDragStart={() => {
-          setIsFollowingUser(false);
-          if (onMapDragStart) onMapDragStart();
-        }}
         styles={[
           {
             featureType: "poi.business",
@@ -2220,18 +2344,19 @@ function InnerMapController({
               setIsFollowingUser(nextVal);
               if (map) {
                 markProgrammaticCamera(400);
+                const targetTilt = nextVal && navigationTarget ? 45 : 0;
                 if (nextVal) {
                   if (userLocation) {
                     const heading = mapHeading ?? userLocation?.heading ?? 0;
                     if (typeof (map as any).moveCamera === 'function') {
-                      (map as any).moveCamera({ center: { lat: userLocation.lat, lng: userLocation.lng }, heading, tilt: 45 });
+                      (map as any).moveCamera({ center: { lat: userLocation.lat, lng: userLocation.lng }, heading, tilt: targetTilt });
                     } else {
                       map.setCenter({ lat: userLocation.lat, lng: userLocation.lng });
-                      map.setTilt(45);
+                      map.setTilt(targetTilt);
                       map.setHeading(heading);
                     }
                   } else {
-                    map.setTilt(45);
+                    map.setTilt(targetTilt);
                   }
                 } else {
                   map.setTilt(0);
@@ -2243,7 +2368,7 @@ function InnerMapController({
                 ? 'bg-blue-600 text-white border-blue-500 shadow-blue-500/25' 
                 : 'bg-white/95 text-slate-700 border-slate-200 hover:bg-white'
             }`}
-            title="Alternar modo Tempo Real (Rotação dinâmica e auto-centralização)"
+            title="Alternar modo Tempo Real (Manter posição no centro do mapa)"
             aria-label="Ativar modo Tempo Real"
           >
             <Compass className={`w-3.5 h-3.5 sm:w-4 sm:h-4 ${isFollowingUser ? 'animate-spin text-white' : 'text-blue-600'}`} style={{ animationDuration: isFollowingUser ? '6s' : '0s' }} />
@@ -2252,6 +2377,7 @@ function InnerMapController({
           
           <button
             onClick={() => {
+              setIsFollowingUser(true);
               if (onLocateUser) {
                 onLocateUser();
               }
@@ -2273,7 +2399,12 @@ function InnerMapController({
               onClick={() => {
                 if (map) {
                   const currentZ = map.getZoom() || 17;
-                  map.setZoom(Math.min(21, currentZ + 1));
+                  const nextZ = Math.min(21, currentZ + 1);
+                  if (isFollowingUser && userLocation && !searchAnchor && !activeSelectedPlace) {
+                    markProgrammaticCamera(350);
+                    map.setCenter({ lat: userLocation.lat, lng: userLocation.lng });
+                  }
+                  map.setZoom(nextZ);
                 }
               }}
               className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center hover:bg-slate-100 text-slate-800 font-bold text-lg sm:text-xl border-b border-slate-200 active:bg-slate-200 transition-all cursor-pointer select-none"
@@ -2286,7 +2417,12 @@ function InnerMapController({
               onClick={() => {
                 if (map) {
                   const currentZ = map.getZoom() || 17;
-                  map.setZoom(Math.max(3, currentZ - 1));
+                  const nextZ = Math.max(3, currentZ - 1);
+                  if (isFollowingUser && userLocation && !searchAnchor && !activeSelectedPlace) {
+                    markProgrammaticCamera(350);
+                    map.setCenter({ lat: userLocation.lat, lng: userLocation.lng });
+                  }
+                  map.setZoom(nextZ);
                 }
               }}
               className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center hover:bg-slate-100 text-slate-800 font-bold text-lg sm:text-xl active:bg-slate-200 transition-all cursor-pointer select-none"

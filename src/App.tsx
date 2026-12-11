@@ -624,7 +624,7 @@ export default function App() {
         timestamp: Date.now()
       });
     }
-    setTracking(false);
+    setTracking(!searchAnchor);
   };
 
   useEffect(() => {
@@ -754,8 +754,8 @@ export default function App() {
 
   // Request real-time geolocation on mount or when requested
   const watchIdRef = useRef<number | null>(null);
-  const [isTrackingLocation, setIsTrackingLocation] = useState(false);
-  const isTrackingRef = useRef(false);
+  const [isTrackingLocation, setIsTrackingLocation] = useState(true);
+  const isTrackingRef = useRef(true);
   const prevLocRef = useRef<{lat: number, lng: number} | null>(null);
   const prevHeadingRef = useRef<number | null>(null);
 
@@ -771,9 +771,7 @@ export default function App() {
         watchIdRef.current = null;
       }
       
-      if (!isInitial) {
-        setTracking(true);
-      }
+      setTracking(true);
 
       if (isManualClick) {
         showToast('Atualizando localização em tempo real...');
@@ -1182,11 +1180,11 @@ export default function App() {
           searchQuery={searchQuery}
           onSearchChange={(q) => {
             setSearchQuery(q);
-            setTracking(false);
+            if (searchAnchor) setTracking(false);
           }}
           onSearchSubmit={() => {
             setSearchSubmitTrigger((n) => n + 1);
-            setTracking(false);
+            if (searchAnchor) setTracking(false);
           }}
           searchRadiusMeters={searchRadius}
           onSearchRadiusChange={handleSearchRadiusChange}
@@ -1197,6 +1195,7 @@ export default function App() {
           searchAnchor={searchAnchor}
           onClearSearchAnchor={() => {
             setSearchAnchor(null);
+            setTracking(true);
             const center = userLocation || { lat: -23.5505, lng: -46.6333 };
             setFocusLocationTrigger({
               lat: center.lat,
@@ -1280,6 +1279,14 @@ export default function App() {
               lat: center.lat,
               lng: center.lng,
               zoom: getZoomForRadius(searchRadius),
+              timestamp: Date.now()
+            });
+            if (!searchAnchor) setTracking(true);
+          } else if (!searchAnchor && userLocation) {
+            setTracking(true);
+            setFocusLocationTrigger({
+              lat: userLocation.lat,
+              lng: userLocation.lng,
               timestamp: Date.now()
             });
           }
@@ -1380,6 +1387,14 @@ export default function App() {
                 lat: center.lat,
                 lng: center.lng,
                 zoom: getZoomForRadius(searchRadius),
+                timestamp: Date.now()
+              });
+              if (!searchAnchor) setTracking(true);
+            } else if (!searchAnchor && userLocation) {
+              setTracking(true);
+              setFocusLocationTrigger({
+                lat: userLocation.lat,
+                lng: userLocation.lng,
                 timestamp: Date.now()
               });
             }
